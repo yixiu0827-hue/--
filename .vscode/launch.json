@@ -1,0 +1,40 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "flutter",
+            "cwd": "Users\\user\\flutter",
+            "request": "launch",
+            "type": "dart"
+        },
+        {
+            "name": "dart程式碼_1205修改版",
+            "cwd": "$Recycle.Bin\\S-1-5-21-800939598-1042626296-774972447-1001\\$RKP4CS9\\dart程式碼_1205修改版",
+            "request": "launch",
+            "type": "dart"
+        },
+        {
+            "name": "dart程式碼_1205修改版 (profile mode)",
+            "cwd": "$Recycle.Bin\\S-1-5-21-800939598-1042626296-774972447-1001\\$RKP4CS9\\dart程式碼_1205修改版",
+            "request": "launch",
+            "type": "dart",
+            "flutterMode": "profile"
+        },
+        {
+            "name": "dart程式碼_1205修改版 (release mode)",
+            "cwd": "$Recycle.Bin\\S-1-5-21-800939598-1042626296-774972447-1001\\$RKP4CS9\\dart程式碼_1205修改版",
+            "request": "launch",
+            "type": "dart",
+            "flutterMode": "release"
+        },
+        {
+            "name": "flutter",
+            "cwd": "$Recycle.Bin\\S-1-5-21-800939598-1042626296-774972447-1001\\$RKP4CS9\\flutter",
+            "request": "launch",
+            "type": "dart"
+        }
+    ]
+}

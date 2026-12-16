@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "274949438415",
+    "project_id": "web-app-b634c",
+    "storage_bucket": "web-app-b634c.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:274949438415:android:5a6d0ae92bdd655ee970ba",
+        "android_client_info": {
+          "package_name": "com.example.jiba"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "274949438415-m0d7o18i77o1vgvto4agiut4nudk6ani.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAYlNiuEhAyvfcQ2DdWLWL_q7DO6hloArE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "274949438415-m0d7o18i77o1vgvto4agiut4nudk6ani.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
