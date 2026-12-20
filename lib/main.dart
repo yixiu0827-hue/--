@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -7,13 +8,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:audioplayers/audioplayers.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_common_ffi.dart';
 import 'package:video_player/video_player.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:google_sign_in_dartio/google_sign_in_dartio.dart';
 
 import 'memo_store.dart';
+import 'boss_persona.dart';
 import 'auth_service.dart';
 import 'deadline_notification_service.dart';
 
@@ -23,7 +25,7 @@ import 'deadline_notification_service.dart';
 //  設計原則
 //  1. 使用 iOS 慣用的淺灰分組底色、圓角卡片與彈性捲動。
 //  2. 支援淺色與深色模式，保留暖金色作為品牌點綴。
-//  3. 全 APP 使用 Noto Sans TC，以字級和字重建立層次。
+//  3. 全 APP 使用 Noto Sans TC，透過字級與字重建立層次。
 //  4. 角色圖片按原比例顯示，避免變形與拼圖裁切。
 //  5. 卡片、月曆、按鈕共用同一套色彩語言。
 //
@@ -33,14 +35,10 @@ import 'deadline_notification_service.dart';
 /// 第一次開啟、資料庫為空時，是否塞入示範資料（正式使用可改成 false）
 const bool kSeedDemoData = true;
 const String appName = '記吧！';
-const String bossName = '顧北辰';
-const String openingVideoAsset = 'assets/video/media1.mp4';
-
-/// 顧北辰主視覺：以原圖比例呈現，避免裁切角色。
-const String bossAsset = 'assets/boss_ceo.jpg';
-
-/// 小頭像使用另一張照片，避免和首頁主視覺重複。
-const String bossAvatarAsset = 'assets/boss_portrait.jpg';
+BossPersona activePersona = guPersona;
+String get bossName => activePersona.name;
+String get bossAsset => activePersona.portrait;
+String get bossAvatarAsset => activePersona.avatar;
 
 final appTheme = AppThemeController();
 
@@ -92,6 +90,9 @@ void updateSystemUiStyle(bool isDark) {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows && windowsGoogleOAuthClientId.trim().isNotEmpty) {
+    await GoogleSignInDart.register(clientId: windowsGoogleOAuthClientId);
+  }
   await appTheme.load();
   JC.isDark = appTheme.isDark;
   await AuthService.instance.initialize();
@@ -100,6 +101,13 @@ Future<void> main() async {
   if (Platform.isWindows || Platform.isLinux) {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
+  }
+
+  try {
+    final progress = await MemoStore.instance.fetchPersonaProgress();
+    activePersona = personaById(progress.selected);
+  } catch (error) {
+    debugPrint('讀取角色設定失敗：$error');
   }
 
   updateSystemUiStyle(appTheme.isDark);
@@ -142,7 +150,17 @@ class JC {
       c.withAlpha((o.clamp(0.0, 1.0) * 255).round());
 }
 
-/// 全 App 統一使用 Noto Sans TC，以字級、字重與字距建立層次。
+/// 字體隨 App 打包，離線也能顯示繁體中文。
+const String _appFontFamily = 'NotoSansTC';
+List<String>? get _appFontFallback => null;
+
+FontWeight _refinedWeight(FontWeight weight) {
+  if (weight == FontWeight.w400) return FontWeight.w500;
+  if (weight == FontWeight.w500) return FontWeight.w600;
+  if (weight == FontWeight.w600) return FontWeight.w700;
+  return weight;
+}
+
 TextStyle serif(
   double size, {
   FontWeight w = FontWeight.w700,
@@ -150,9 +168,12 @@ TextStyle serif(
   double? ls,
   double? h,
 }) {
-  return GoogleFonts.notoSansTc(
+  return TextStyle(
+    fontFamily: _appFontFamily,
+    fontFamilyFallback: _appFontFallback,
     fontSize: size,
-    fontWeight: w,
+    fontWeight: _refinedWeight(w),
+    fontVariations: [FontVariation('wght', _refinedWeight(w).value.toDouble())],
     color: c ?? JC.ivory,
     letterSpacing: ls,
     height: h,
@@ -161,14 +182,17 @@ TextStyle serif(
 
 TextStyle sans(
   double size, {
-  FontWeight w = FontWeight.w400,
+  FontWeight w = FontWeight.w600,
   Color? c,
   double? ls,
   double? h,
 }) {
-  return GoogleFonts.notoSansTc(
+  return TextStyle(
+    fontFamily: _appFontFamily,
+    fontFamilyFallback: _appFontFallback,
     fontSize: size,
-    fontWeight: w,
+    fontWeight: _refinedWeight(w),
+    fontVariations: [FontVariation('wght', _refinedWeight(w).value.toDouble())],
     color: c ?? JC.ivory,
     letterSpacing: ls,
     height: h,
@@ -238,9 +262,8 @@ String _formatDueDateTime(String dueDate) {
   return '${ymd(due)}　$hour:$minute';
 }
 
-/// 備忘錄的「種類」：note（私人記事）/ task（執行命令）/ inbox（機密檔案）
+/// 備忘錄分類：note（記事）或 task（命令）。
 String kindOf(Memo m) {
-  if (m.isInbox == 1) return 'inbox';
   return m.memoType == 'task' ? 'task' : 'note';
 }
 
@@ -288,14 +311,14 @@ DueInfo? dueInfoOf(Memo m) {
 // ============================================================
 
 Widget bossPicture({
-  String asset = bossAsset,
+  String? asset,
   double? height,
   double? width,
   BoxFit fit = BoxFit.cover,
   Alignment alignment = Alignment.topCenter,
 }) {
   return Image.asset(
-    asset,
+    asset ?? bossAsset,
     height: height,
     width: width,
     fit: fit,
@@ -326,8 +349,16 @@ class BossAvatar extends StatelessWidget {
       ),
       child: ClipOval(
         child: Transform.scale(
-          scale: 1.55,
-          alignment: Alignment.topCenter,
+          scale: activePersona.isDuo
+              ? 1.0
+              : activePersona.id == 'bai'
+              ? 2.5
+              : 1.55,
+          alignment: activePersona.isDuo
+              ? Alignment.topCenter
+              : activePersona.id == 'bai'
+              ? const Alignment(0, -0.6)
+              : Alignment.topCenter,
           child: bossPicture(
             asset: bossAvatarAsset,
             width: size,
@@ -641,28 +672,22 @@ class JibaApp extends StatelessWidget {
                   surface: JC.surface,
                   onSurface: JC.ivory,
                 ),
-            textTheme: GoogleFonts.notoSansTcTextTheme(baseTheme.textTheme)
-                .apply(bodyColor: JC.ivory, displayColor: JC.ivory),
+            textTheme: baseTheme.textTheme.apply(
+              fontFamily: _appFontFamily,
+              fontFamilyFallback: _appFontFallback,
+              bodyColor: JC.ivory,
+              displayColor: JC.ivory,
+            ),
             datePickerTheme: DatePickerThemeData(
               locale: const Locale('zh', 'TW'),
               backgroundColor: JC.sheet,
               surfaceTintColor: Colors.transparent,
               headerBackgroundColor: JC.surface,
               headerForegroundColor: JC.ivory,
-              headerHeadlineStyle: GoogleFonts.notoSansTc(
-                fontSize: 30,
-                fontWeight: FontWeight.w700,
-              ),
-              headerHelpStyle: GoogleFonts.notoSansTc(
-                fontSize: 12,
-                color: JC.muted,
-              ),
-              weekdayStyle: GoogleFonts.notoSansTc(
-                fontSize: 12,
-                color: JC.gold,
-                fontWeight: FontWeight.w600,
-              ),
-              dayStyle: GoogleFonts.notoSansTc(fontSize: 14),
+              headerHeadlineStyle: sans(30, w: FontWeight.w700),
+              headerHelpStyle: sans(12, c: JC.muted),
+              weekdayStyle: sans(12, c: JC.gold, w: FontWeight.w600),
+              dayStyle: sans(14),
               dayForegroundColor: WidgetStateProperty.resolveWith((states) {
                 if (states.contains(WidgetState.selected)) return JC.bg;
                 if (states.contains(WidgetState.disabled)) return JC.muted;
@@ -674,7 +699,7 @@ class JibaApp extends StatelessWidget {
               }),
               todayForegroundColor: WidgetStatePropertyAll(JC.gold),
               todayBorder: BorderSide(color: JC.gold),
-              yearStyle: GoogleFonts.notoSansTc(fontSize: 14, color: JC.ivory),
+              yearStyle: sans(14),
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(24),
                 side: BorderSide(color: JC.line),
@@ -691,8 +716,13 @@ class JibaApp extends StatelessWidget {
           ),
           home: SplashScreen(
             onEnter: (ctx) {
-              Navigator.of(ctx)
-                  .pushReplacement(fadeRoute(const AccountGateScreen()));
+              Navigator.of(ctx).pushReplacement(
+                fadeRoute(
+                  DeadlineNotificationService.instance.hasPendingNavigation
+                      ? const JibaHome()
+                      : const AccountGateScreen(),
+                ),
+              );
             },
           ),
         );
@@ -718,6 +748,7 @@ class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   VideoPlayerController? _videoController;
+  Timer? _openingTimeout;
   late final Animation<double> _portraitFade;
   late final Animation<Offset> _portraitSlide;
   late final Animation<double> _portraitScale;
@@ -729,6 +760,7 @@ class _SplashScreenState extends State<SplashScreen>
   void initState() {
     super.initState();
     updateSystemUiStyle(true);
+    _openingTimeout = Timer(const Duration(seconds: 12), _enter);
     unawaited(_initializeOpeningVideo());
 
     _controller = AnimationController(
@@ -763,19 +795,21 @@ class _SplashScreenState extends State<SplashScreen>
             curve: const Interval(0.42, 0.9, curve: Curves.easeOutCubic),
           ),
         );
-    _controller.addStatusListener((status) {
-      if (status == AnimationStatus.completed) _enter();
-    });
     _controller.forward();
+  }
+
+  void _onOpeningVideoUpdate() {
+    if (_videoController?.value.isCompleted == true) _enter();
   }
 
   Future<void> _initializeOpeningVideo() async {
     VideoPlayerController? player;
     try {
-      final data = await rootBundle.load(openingVideoAsset);
+      final persona = activePersona;
+      final data = await rootBundle.load(persona.video);
       final tempDir = await getTemporaryDirectory();
       final videoFile = File(
-        '${tempDir.path}${Platform.pathSeparator}jiba_opening_media1.mp4',
+        '${tempDir.path}${Platform.pathSeparator}jiba_opening_${persona.id}.mp4',
       );
       await videoFile.writeAsBytes(
         data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
@@ -784,17 +818,27 @@ class _SplashScreenState extends State<SplashScreen>
       player = VideoPlayerController.file(videoFile);
       _videoController = player;
       await player.initialize();
-      await player.setLooping(true);
+      await player.setLooping(false);
       await player.setVolume(0.9);
       if (!mounted || _entered) {
         await player.dispose();
         _videoController = null;
         return;
       }
+      _openingTimeout?.cancel();
+      _openingTimeout = Timer(
+        player.value.duration + const Duration(seconds: 3),
+        _enter,
+      );
+      player.addListener(_onOpeningVideoUpdate);
       await player.play();
       setState(() {});
     } catch (error) {
       debugPrint('開場影片載入失敗：$error');
+      _openingTimeout?.cancel();
+      if (mounted && !_entered) {
+        _openingTimeout = Timer(const Duration(seconds: 3), _enter);
+      }
       if (player != null) {
         await player.dispose();
         if (identical(_videoController, player)) _videoController = null;
@@ -806,6 +850,7 @@ class _SplashScreenState extends State<SplashScreen>
     if (_entered || !mounted) return;
 
     _entered = true;
+    _openingTimeout?.cancel();
     unawaited(_videoController?.pause());
     updateSystemUiStyle(appTheme.isDark);
     widget.onEnter(context);
@@ -813,6 +858,7 @@ class _SplashScreenState extends State<SplashScreen>
 
   @override
   void dispose() {
+    _openingTimeout?.cancel();
     final video = _videoController;
     if (video != null) unawaited(video.dispose());
     _controller.dispose();
@@ -918,7 +964,11 @@ class _SplashScreenState extends State<SplashScreen>
                               ),
                               const SizedBox(width: 7),
                               Text(
-                                '北辰集團・執行長',
+                                activePersona.isDuo
+                                    ? '雙人搭檔'
+                                    : activePersona.id == 'bai'
+                                    ? '溫柔陪伴'
+                                    : '北辰集團・執行長',
                                 style: sans(11, c: splashGold, ls: 1.2),
                               ),
                               const Spacer(),
@@ -931,7 +981,11 @@ class _SplashScreenState extends State<SplashScreen>
                           ),
                           const SizedBox(height: 7),
                           Text(
-                            '「從現在起，進度由我盯著。」',
+                            activePersona.isDuo
+                                ? '「一起把今天的安排整理好。」'
+                                : activePersona.id == 'bai'
+                                ? '「慢慢來，我會陪你一起完成。」'
+                                : '「從現在起，進度由我盯著。」',
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: sans(
@@ -1011,124 +1065,112 @@ class _AccountGateScreenState extends State<AccountGateScreen> {
 
     return Scaffold(
       backgroundColor: JC.bg,
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(24, 20, 24, 32),
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(26),
-                  child: AspectRatio(
-                    aspectRatio: 0.95,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Image.asset(bossAsset, fit: BoxFit.cover),
-                        const DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [Colors.transparent, Color(0xDD111214)],
-                              stops: [0.48, 1],
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.asset(
+            bossAsset,
+            fit: BoxFit.cover,
+            alignment: Alignment.topCenter,
+          ),
+          SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 480),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              hasAccount ? '歡迎回來' : '歡迎使用記吧！',
+                              textAlign: TextAlign.center,
+                              style:
+                                  serif(
+                                    28,
+                                    c: Colors.white,
+                                    w: FontWeight.w700,
+                                  ).copyWith(
+                                    shadows: const [
+                                      Shadow(
+                                        color: Colors.black87,
+                                        blurRadius: 10,
+                                        offset: Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
                             ),
-                          ),
-                        ),
-                        Positioned(
-                          left: 22,
-                          right: 22,
-                          bottom: 22,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('顧北辰', style: serif(27, c: Colors.white)),
-                              const SizedBox(height: 5),
-                              Text(
-                                '你的安排，我會替你記著。',
-                                style: sans(14, c: Colors.white.withAlpha(220)),
+                            const SizedBox(height: 20),
+                            SizedBox(
+                              height: 54,
+                              child: FilledButton.icon(
+                                onPressed: _busy ? null : _continueWithGoogle,
+                                icon: const Icon(
+                                  Icons.g_mobiledata_rounded,
+                                  size: 28,
+                                ),
+                                label: Text(
+                                  hasAccount
+                                      ? '繼續使用 Google 帳號'
+                                      : '使用 Google 註冊／登入',
+                                  style: sans(15, w: FontWeight.w700, c: JC.bg),
+                                ),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: JC.gold,
+                                  foregroundColor: JC.bg,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              height: 54,
+                              child: OutlinedButton(
+                                onPressed: _busy ? null : _continueAsGuest,
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  backgroundColor: Colors.black26,
+                                  side: const BorderSide(color: Colors.white54),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                                child: Text(
+                                  hasAccount ? '改用訪客模式' : '以訪客身分繼續',
+                                  style: sans(
+                                    15,
+                                    w: FontWeight.w600,
+                                    c: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (_busy) ...[
+                              const SizedBox(height: 12),
+                              Center(
+                                child: CircularProgressIndicator(
+                                  color: JC.gold,
+                                ),
                               ),
                             ],
-                          ),
+                          ],
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 25),
-                Text(
-                  hasAccount ? '歡迎回來' : '先選擇你的使用方式',
-                  textAlign: TextAlign.center,
-                  style: serif(22, w: FontWeight.w700),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  hasAccount
-                      ? (user.email ?? user.displayName ?? 'Google 帳號已登入')
-                      : '登入後可備份好感度；命令仍保存在這台裝置',
-                  textAlign: TextAlign.center,
-                  style: sans(13, c: JC.muted),
-                ),
-                const SizedBox(height: 24),
-                SizedBox(
-                  height: 54,
-                  child: FilledButton.icon(
-                    onPressed: _busy ? null : _continueWithGoogle,
-                    icon: const Icon(Icons.g_mobiledata_rounded, size: 28),
-                    label: Text(
-                      hasAccount ? '繼續使用 Google 帳號' : '使用 Google 註冊／登入',
-                      style: sans(15, w: FontWeight.w700, c: JC.bg),
-                    ),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: JC.gold,
-                      foregroundColor: JC.bg,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 12),
-                SizedBox(
-                  height: 52,
-                  child: OutlinedButton(
-                    onPressed: _busy ? null : _continueAsGuest,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: JC.ivory,
-                      side: BorderSide(color: JC.line),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                    child: Text(
-                      hasAccount ? '改用訪客模式' : '以訪客身分繼續',
-                      style: sans(14, w: FontWeight.w600),
-                    ),
-                  ),
-                ),
-                if (_busy) ...[
-                  const SizedBox(height: 16),
-                  Center(child: CircularProgressIndicator(color: JC.gold)),
-                ],
-                if (!AuthService.instance.firebaseReady) ...[
-                  const SizedBox(height: 14),
-                  Text(
-                    '目前可使用本機訪客模式。完成 Firebase 設定後即可啟用 Google 登入。',
-                    textAlign: TextAlign.center,
-                    style: sans(11.5, c: JC.muted, h: 1.5),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Text(
-                  '命令目前保存在這台裝置；登入後可備份好感度。',
-                  textAlign: TextAlign.center,
-                  style: sans(11, c: JC.muted),
-                ),
-              ],
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -1146,12 +1188,12 @@ class JibaHome extends StatefulWidget {
 }
 
 class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
-  // 0 首頁 / 1 私人記事 / 2 執行命令 / 3 機密檔案 / 4 設定
+  // 0 首頁 / 1 記事 / 2 命令 / 3 月曆 / 4 設定
   int currentIndex = 0;
   DateTime selectedDay = DateTime.now();
+  DateTime visibleMonth = DateTime(DateTime.now().year, DateTime.now().month);
 
   bool reminderEnabled = true;
-  bool gentleTone = false;
   String searchText = '';
   int taskFilter = 0; // 0 全部 / 1 待辦 / 2 已完成
 
@@ -1159,10 +1201,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   bool loading = true;
   String? loadError;
   bool _seeded = false;
-  int affectionPoints = 0;
+  PersonaProgress personaProgress = const PersonaProgress();
   bool _focusRunning = false;
   bool _focusLeftApp = false;
   bool _reminderPreferenceLoaded = false;
+  StreamSubscription<void>? _notificationSubscription;
 
   final TextEditingController searchController = TextEditingController();
   final math.Random _random = math.Random();
@@ -1185,8 +1228,19 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     '先完成手邊這件，之後再慢慢整理。',
   ];
 
+  final List<String> duoQuotes = const [
+    '我們一起把今天的待辦整理好吧。',
+    '先挑一件開始，我們陪你完成。',
+    '忙了一陣子了，記得適時休息。',
+    '一步一步來，今天的進度交給我們一起看。',
+  ];
+
   String get randomQuote {
-    final list = gentleTone ? gentleQuotes : commandQuotes;
+    final list = activePersona.isDuo
+        ? duoQuotes
+        : activePersona.id == 'bai'
+        ? gentleQuotes
+        : commandQuotes;
     return list[_random.nextInt(list.length)];
   }
 
@@ -1215,34 +1269,20 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     return JC.gold;
   }
 
-  String get affectionLevel {
-    if (affectionPoints >= 300) return '專屬默契';
-    if (affectionPoints >= 150) return '高度信任';
-    if (affectionPoints >= 50) return '逐漸熟悉';
-    return '初步合作';
-  }
-
-  int get nextAffectionTarget {
-    if (affectionPoints < 50) return 50;
-    if (affectionPoints < 150) return 150;
-    if (affectionPoints < 300) return 300;
-    return 300;
-  }
-
-  double get affectionProgress {
-    if (affectionPoints >= 300) return 1;
-    final previous = affectionPoints < 50
-        ? 0
-        : affectionPoints < 150
-        ? 50
-        : 150;
-    return ((affectionPoints - previous) / (nextAffectionTarget - previous))
-        .clamp(0.0, 1.0)
-        .toDouble();
-  }
-
   String get bossQuote {
     final unfinished = unfinishedCount;
+
+    if (activePersona.isDuo) {
+      if (unfinished == 0) return '今天的安排都完成了，一起休息一下吧。';
+      if (overdueCount > 0) return '有 $overdueCount 件逾期了，我們一起重新安排。';
+      return '先選一件待辦，我們陪你一起完成。';
+    }
+
+    if (activePersona.id == 'bai') {
+      if (unfinished == 0) return '今天辛苦了，完成的事都值得好好休息。';
+      if (overdueCount > 0) return '有 $overdueCount 件逾期了，我們一起重新安排，好嗎？';
+      return '先挑一件想做的事，我會陪你慢慢完成。';
+    }
 
     if (totalTasks == 0) {
       return '先把想做的事記下來，我幫你整理。';
@@ -1403,13 +1443,19 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     super.initState();
     _taskVoicePlayer = AudioPlayer();
     WidgetsBinding.instance.addObserver(this);
+    _notificationSubscription = DeadlineNotificationService
+        .instance
+        .navigationEvents
+        .listen((_) {
+          if (mounted) unawaited(_load());
+        });
     _load(checkOverdueOnStartup: true);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_syncDeadlineNotifications());
+      unawaited(_load());
     }
     if (!_focusRunning) return;
     if (state == AppLifecycleState.inactive ||
@@ -1425,6 +1471,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _notificationSubscription?.cancel();
     searchController.dispose();
     unawaited(_taskVoicePlayer.dispose());
     super.dispose();
@@ -1435,6 +1482,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   }
 
   Future<void> _playTaskVoice(String asset, String label) async {
+    // 目前提供的語音屬於顧北辰，白景川尚未有對應錄音。
+    if (activePersona.id != 'gu') return;
     try {
       await _taskVoicePlayer.stop();
       await _taskVoicePlayer.setReleaseMode(ReleaseMode.stop);
@@ -1446,20 +1495,53 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
   }
 
+  void _focusVoice(String asset) {
+    if (activePersona.id != 'gu') return;
+    final message = switch (asset) {
+      'audio/focus_start.mp3' => '開始專注。',
+      'audio/focus_pause.mp3' => '已暫停專注。',
+      'audio/focus_end.mp3' => '專注已結束。',
+      _ => '專注狀態已更新。',
+    };
+    toast(message);
+    unawaited(_playTaskVoice(asset, '專注'));
+  }
+
   Future<void> _load({bool checkOverdueOnStartup = false}) async {
     try {
       await _loadReminderPreference();
+      await MemoStore.instance.migrateInboxToNotes();
       var list = await MemoStore.instance.fetchMemos();
-      var points = await MemoStore.instance.fetchAffectionPoints();
-      final cloudAffection = await AuthService.instance
-          .fetchCloudAffectionPoints();
-      if (cloudAffection != null) {
-        final cloudPoints = cloudAffection.points;
-        if (cloudPoints == null) {
-          unawaited(AuthService.instance.saveCloudAffectionPoints(points));
-        } else if (cloudPoints != points) {
-          await MemoStore.instance.setAffectionPoints(cloudPoints);
-          points = cloudPoints;
+      var progress = await MemoStore.instance.fetchPersonaProgress();
+      var canReadCloudProgress = true;
+      if (await MemoStore.instance.hasPendingNotificationProgress() &&
+          AuthService.instance.currentUser != null) {
+        try {
+          await AuthService.instance.saveCloudPersonaProgress(
+            progress,
+            throwOnError: true,
+          );
+          await MemoStore.instance.clearPendingNotificationProgress();
+        } catch (error) {
+          canReadCloudProgress = false;
+          debugPrint('通知進度尚未同步：$error');
+        }
+      }
+      if (checkOverdueOnStartup && canReadCloudProgress) {
+        final cloud = await AuthService.instance.fetchCloudAffectionPoints();
+        if (cloud != null) {
+          if (cloud.points == null) {
+            unawaited(AuthService.instance.saveCloudPersonaProgress(progress));
+          } else {
+            await MemoStore.instance.setPersonaProgress(
+              PersonaProgress(
+                coins: cloud.points!,
+                owned: cloud.owned,
+                selected: cloud.selected,
+              ),
+            );
+            progress = await MemoStore.instance.fetchPersonaProgress();
+          }
         }
       }
 
@@ -1472,11 +1554,15 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         memos = list;
-        affectionPoints = points;
+        personaProgress = progress;
+        activePersona = personaById(progress.selected);
         loading = false;
         loadError = null;
       });
       unawaited(_syncDeadlineNotifications(list));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openNotificationDestination();
+      });
       if (checkOverdueOnStartup && !_startupOverdueVoiceChecked) {
         _startupOverdueVoiceChecked = true;
         final hasOverdueTask = list.any(
@@ -1486,6 +1572,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               isDueOverdue(memo.dueDate),
         );
         if (hasOverdueTask) {
+          if (activePersona.id == 'gu') toast('有命令已逾期，請查看待辦。');
           unawaited(_playTaskVoice('audio/task_overdue.mp3', '任務逾期'));
         }
       }
@@ -1507,6 +1594,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       final current = source ?? memos;
       await DeadlineNotificationService.instance.syncTasks(
         current.where((memo) => kindOf(memo) == 'task'),
+        persona: activePersona,
       );
     } catch (error) {
       debugPrint('更新任務通知失敗：$error');
@@ -1603,7 +1691,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         isCompleted: 0,
         createdAt: made(5),
         memoType: 'note',
-        isInbox: 1,
+        isInbox: 0,
       ),
     ];
 
@@ -1621,9 +1709,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     required String due,
     required String kind,
     required bool pinned,
+    required bool sendNotifications,
+    required List<int> notificationOffsets,
   }) async {
     final memoType = kind == 'task' ? 'task' : 'note';
-    final isInbox = kind == 'inbox' ? 1 : 0;
+    const isInbox = 0;
+    final savedDue = kind == 'task' ? due : '';
 
     try {
       if (old == null) {
@@ -1633,12 +1724,14 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             content: content,
             category: category,
             priority: priority,
-            dueDate: due,
+            dueDate: savedDue,
             isCompleted: 0,
             createdAt: DateTime.now().toIso8601String(),
             memoType: memoType,
             isInbox: isInbox,
             isPinned: pinned ? 1 : 0,
+            reminderEnabled: sendNotifications ? 1 : 0,
+            notificationOffsets: jsonEncode(notificationOffsets),
           ),
         );
       } else {
@@ -1648,10 +1741,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             content: content,
             category: category,
             priority: priority,
-            dueDate: due,
+            dueDate: savedDue,
             memoType: memoType,
             isInbox: isInbox,
             isPinned: pinned ? 1 : 0,
+            reminderEnabled: sendNotifications ? 1 : 0,
+            notificationOffsets: jsonEncode(notificationOffsets),
           ),
         );
       }
@@ -1659,7 +1754,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       if (old == null && kind == 'task') {
         unawaited(_playTaskAddedVoice());
       }
-      if (kind == 'task' && due.isNotEmpty && reminderEnabled) {
+      if (kind == 'task' &&
+          sendNotifications &&
+          due.isNotEmpty &&
+          notificationOffsets.isNotEmpty &&
+          reminderEnabled) {
         final allowed = await DeadlineNotificationService.instance
             .requestPermission();
         if (!allowed) {
@@ -1678,6 +1777,26 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _applyPersonaProgress(PersonaProgress progress) async {
+    final previousPersona = activePersona.id;
+    if (mounted) {
+      setState(() {
+        personaProgress = progress;
+        activePersona = personaById(progress.selected);
+      });
+      if (previousPersona != activePersona.id) {
+        unawaited(_syncDeadlineNotifications());
+      }
+    }
+    unawaited(AuthService.instance.saveCloudPersonaProgress(progress));
+  }
+
+  Future<void> _refreshPersonaProgress() async {
+    await _applyPersonaProgress(
+      await MemoStore.instance.fetchPersonaProgress(),
+    );
+  }
+
   Future<void> toggleDone(Memo m) async {
     final id = m.id;
     if (id == null) return;
@@ -1685,7 +1804,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     final done = m.isCompleted == 0;
     final i = memos.indexWhere((x) => x.id == id);
     if (i < 0) return;
-    final previousLevel = affectionLevel;
     String? completionMessage;
 
     // 先更新畫面（樂觀更新），再寫資料庫
@@ -1696,6 +1814,15 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         clearCompletedAt: !done,
       );
     });
+    if (done && kindOf(m) == 'task') {
+      unawaited(
+        DeadlineNotificationService.instance.cancelTask(m).catchError((
+          Object error,
+        ) {
+          debugPrint('取消命令通知失敗：$error');
+        }),
+      );
+    }
     try {
       if (done && kindOf(m) == 'task') {
         final gained = await MemoStore.instance.completeMemoAndAward(
@@ -1704,30 +1831,19 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         );
         unawaited(_playTaskVoice('audio/task_done.mp3', '完成任務'));
         if (gained > 0) {
-          completionMessage = '任務完成。顧北辰好感度 +$gained';
-        } else if (gained < 0) {
-          completionMessage = '任務逾期了。好感度 $gained，下一次提早安排。';
-        } else if (isDueOverdue(m.dueDate)) {
-          completionMessage = '任務已完成。雖然逾期了，但至少你沒有放棄。';
+          completionMessage = '任務完成，獲得 $gained 金幣。';
         } else {
-          completionMessage = '任務完成。這項任務的好感度獎勵已領取過。';
+          completionMessage = '任務完成。這項任務的金幣已領取過。';
         }
       } else {
         await MemoStore.instance.updateCompletionStatus(id, done);
         toast(done ? '已完成。做得不錯。' : '已恢復待辦狀態，重新安排吧。');
       }
-      final points = await MemoStore.instance.fetchAffectionPoints();
+      await _refreshPersonaProgress();
       await _syncDeadlineNotifications();
-      unawaited(AuthService.instance.saveCloudAffectionPoints(points));
       if (mounted) {
-        setState(() => affectionPoints = points);
         if (done && kindOf(m) == 'task') {
-          final unlockedLevel = affectionLevel != previousLevel;
-          toast(
-            unlockedLevel
-                ? '關係升級：$affectionLevel。$completionMessage'
-                : completionMessage ?? '任務狀態已更新。',
-          );
+          toast(completionMessage ?? '任務狀態已更新。');
         }
       }
     } catch (e) {
@@ -1748,7 +1864,94 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> startFocusSession(Memo memo) async {
+  void _openNotificationDestination() {
+    if (!mounted || loading) return;
+    final destination = DeadlineNotificationService.instance.takeNavigation();
+    if (destination == null) return;
+    final matches = memos.where((m) => m.id == destination.memoId);
+    if (matches.isEmpty) {
+      toast('這則通知對應的命令已不存在。');
+      return;
+    }
+    final memo = matches.first;
+    if (destination.focus && kindOf(memo) == 'task' && memo.isCompleted == 0) {
+      unawaited(startFocusSession(memo, autoStart: true));
+    } else {
+      unawaited(_showNotificationDetail(memo));
+    }
+  }
+
+  Future<void> _showNotificationDetail(Memo memo) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: JC.sheet,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      kindOf(memo) == 'task' ? '命令詳情' : '記事詳情',
+                      style: sans(14, c: JC.muted),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              Text(memo.title, style: serif(24)),
+              const SizedBox(height: 12),
+              Text('分類  ·  ${memo.category}', style: sans(15, c: JC.gold)),
+              if (memo.dueDate.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '截止  ·  ${memo.dueDate.replaceFirst('T', ' ')}',
+                  style: sans(14, c: JC.muted),
+                ),
+              ],
+              if (memo.content.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                Text(memo.content, style: sans(16, h: 1.5)),
+              ],
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 10,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(context, 'edit'),
+                    icon: const Icon(Icons.edit_outlined),
+                    label: const Text('編輯'),
+                  ),
+                  if (kindOf(memo) == 'task' && memo.isCompleted == 0)
+                    FilledButton.icon(
+                      onPressed: () => Navigator.pop(context, 'focus'),
+                      icon: const Icon(Icons.timer_outlined),
+                      label: const Text('開始專注'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'edit') openEditor(memo: memo);
+    if (action == 'focus') await startFocusSession(memo);
+  }
+
+  Future<void> startFocusSession(Memo memo, {bool autoStart = false}) async {
     if (_focusRunning) {
       toast('專注模式已經開始了。先把眼前這件事完成。');
       return;
@@ -1758,7 +1961,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       fadeRoute(
         FocusSessionScreen(
           memo: memo,
+          autoStart: autoStart,
           onRunningChanged: (running) => _focusRunning = running,
+          onVoice: _focusVoice,
         ),
         ms: 350,
       ),
@@ -1768,10 +1973,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     if (elapsed == null || elapsed.inSeconds < 60 || memo.id == null) return;
     try {
       await MemoStore.instance.recordFocusSession(memo.id!, elapsed.inSeconds);
-      final points = await MemoStore.instance.fetchAffectionPoints();
-      unawaited(AuthService.instance.saveCloudAffectionPoints(points));
-      if (mounted) setState(() => affectionPoints = points);
-      toast('專注了 ${elapsed.inMinutes} 分鐘。顧北辰好感度 +5');
+      await _refreshPersonaProgress();
+      toast('專注了 ${elapsed.inMinutes} 分鐘，獲得 5 金幣。');
     } catch (e) {
       toast('專注完成，但紀錄沒有存好：$e');
     }
@@ -1782,15 +1985,19 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     if (id == null) return;
 
     setState(() => memos.removeWhere((x) => x.id == id));
-    toast('已處理乾淨。這種事，不必再提。');
 
     try {
       await MemoStore.instance.deleteMemo(id);
       await _syncDeadlineNotifications();
+      toast('已刪除。');
     } catch (e) {
       toast('刪除失敗：$e');
       await _load();
     }
+  }
+
+  Future<void> requestDelete(Memo memo) async {
+    if (await confirmDelete(memo)) await deleteNow(memo);
   }
 
   // ============================================================
@@ -1806,32 +2013,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         behavior: SnackBarBehavior.floating,
         backgroundColor: JC.surface2,
         elevation: 0,
-        margin: EdgeInsets.fromLTRB(
-          20,
-          0,
-          20,
-          MediaQuery.of(context).padding.bottom + 92,
-        ),
+        margin: EdgeInsets.fromLTRB(20, 0, 20, 8),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: BorderSide(color: JC.a(JC.gold, 0.25)),
         ),
-        content: Row(
-          children: [
-            Container(
-              width: 3,
-              height: 18,
-              decoration: BoxDecoration(
-                color: JC.crimson,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(message, style: sans(13.5, w: FontWeight.w500)),
-            ),
-          ],
-        ),
+        content: Text(message, style: sans(13.5, w: FontWeight.w500)),
         duration: const Duration(milliseconds: 2200),
       ),
     );
@@ -1853,10 +2040,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('想刪掉它？', style: serif(21)),
+              Text('確認刪除？', style: serif(21)),
               const SizedBox(height: 10),
               Text(
-                '「${m.title}」一旦消失，我可不會替你找回來。\n你確定？',
+                '「${m.title}」刪除後無法復原。',
                 style: sans(14, c: JC.muted, h: 1.7),
               ),
               const SizedBox(height: 24),
@@ -1873,7 +2060,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                           borderRadius: BorderRadius.circular(14),
                         ),
                       ),
-                      child: Text('我再想想', style: sans(14, w: FontWeight.w600)),
+                      child: Text('取消', style: sans(14, w: FontWeight.w600)),
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -2131,18 +2318,26 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     String priority = memo?.priority ?? '中';
     String due = memo?.dueDate ?? '';
     bool pinned = (memo?.isPinned ?? 0) == 1;
+    bool sendNotifications = (memo?.reminderEnabled ?? 0) == 1;
+    final reminderOffsets = <int>{
+      ...(() {
+        try {
+          return (jsonDecode(memo?.notificationOffsets ?? '[1440,60]') as List)
+              .whereType<num>()
+              .map((value) => value.toInt());
+        } catch (_) {
+          return <int>[1440, 60];
+        }
+      })(),
+    };
     bool titleError = false;
 
     String kind = memo != null
         ? kindOf(memo)
-        : (currentIndex == 2
-              ? 'task'
-              : currentIndex == 3
-              ? 'inbox'
-              : 'note');
+        : (currentIndex == 2 || currentIndex == 3 ? 'task' : 'note');
 
-    const kindKeys = ['note', 'task', 'inbox'];
-    const kindLabels = ['私人記事', '執行命令', '機密檔案'];
+    const kindKeys = ['note', 'task'];
+    const kindLabels = ['記事', '命令'];
     const priorities = ['高', '中', '低'];
 
     showModalBottomSheet(
@@ -2244,11 +2439,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                                     : Brightness.light,
                                 primaryColor: JC.gold,
                                 textTheme: CupertinoTextThemeData(
-                                  dateTimePickerTextStyle:
-                                      GoogleFonts.notoSansTc(
-                                        color: JC.ivory,
-                                        fontSize: 22,
-                                      ),
+                                  dateTimePickerTextStyle: TextStyle(
+                                    fontFamily: _appFontFamily,
+                                    fontFamilyFallback: _appFontFallback,
+                                    color: JC.ivory,
+                                    fontSize: 22,
+                                  ),
                                 ),
                               ),
                               child: CupertinoDatePicker(
@@ -2277,6 +2473,102 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               setS(() => due = selected.toIso8601String());
             }
 
+            Future<void> addCustomReminder() async {
+              final minutesController = TextEditingController(text: '30');
+              String unit = '分鐘';
+              final result = await showDialog<int>(
+                context: context,
+                builder: (dialogContext) => StatefulBuilder(
+                  builder: (dialogContext, setDialogState) => AlertDialog(
+                    backgroundColor: JC.sheet,
+                    title: Text('自訂提醒時間', style: serif(19)),
+                    content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextField(
+                          controller: minutesController,
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            labelText: '截止前多久提醒',
+                            labelStyle: sans(13, c: JC.muted),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          initialValue: unit,
+                          decoration: InputDecoration(
+                            labelText: '單位',
+                            labelStyle: sans(13, c: JC.muted),
+                          ),
+                          items: const ['分鐘', '小時', '天', '週']
+                              .map(
+                                (value) => DropdownMenuItem(
+                                  value: value,
+                                  child: Text(value),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (value) =>
+                              setDialogState(() => unit = value ?? '分鐘'),
+                        ),
+                      ],
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialogContext),
+                        child: const Text('取消'),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          final amount = int.tryParse(minutesController.text);
+                          if (amount == null || amount <= 0) return;
+                          final multiplier = switch (unit) {
+                            '小時' => 60,
+                            '天' => 1440,
+                            '週' => 10080,
+                            _ => 1,
+                          };
+                          Navigator.pop(dialogContext, amount * multiplier);
+                        },
+                        child: const Text('加入'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+              minutesController.dispose();
+              if (result != null) setS(() => reminderOffsets.add(result));
+            }
+
+            String customReminderLabel(int minutes) {
+              if (minutes % 10080 == 0) return '${minutes ~/ 10080} 週前';
+              if (minutes % 1440 == 0) return '${minutes ~/ 1440} 天前';
+              if (minutes % 60 == 0) return '${minutes ~/ 60} 小時前';
+              return '$minutes 分鐘前';
+            }
+
+            final standardReminders = <MapEntry<int, String>>[
+              const MapEntry(0, '截止時間'),
+              const MapEntry(10, '10 分鐘前'),
+              const MapEntry(60, '1 小時前'),
+              const MapEntry(1440, '1 天前'),
+              const MapEntry(7200, '5 天前'),
+              const MapEntry(10080, '1 週前'),
+            ];
+            final reminderOptions = [
+              ...standardReminders,
+              ...reminderOffsets
+                  .where(
+                    (minutes) => !standardReminders.any(
+                      (option) => option.key == minutes,
+                    ),
+                  )
+                  .map(
+                    (minutes) =>
+                        MapEntry(minutes, customReminderLabel(minutes)),
+                  ),
+            ];
+
             return Padding(
               padding: EdgeInsets.only(
                 bottom: MediaQuery.of(context).viewInsets.bottom,
@@ -2302,7 +2594,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                       children: [
                         Expanded(
                           child: Text(
-                            memo == null ? '下達新命令' : '修改命令',
+                            memo == null
+                                ? (kind == 'task' ? '下達新命令' : '新增記事')
+                                : (kind == 'task' ? '修改命令' : '修改記事'),
                             style: serif(24),
                           ),
                         ),
@@ -2313,11 +2607,13 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      memo == null ? '說吧，這次有什麼事要我替你記住？' : '想改？可以。我只認最新的版本。',
-                      style: sans(13.5, c: JC.muted),
-                    ),
+                    if (memo == null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        kind == 'task' ? '說吧，這次有什麼事要我替你記住？' : '把想法記下來。',
+                        style: sans(13.5, c: JC.muted),
+                      ),
+                    ],
                     const SizedBox(height: 20),
 
                     Segmented(
@@ -2369,11 +2665,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                         ),
                       ),
 
-                    label('內容'),
+                    label(kind == 'task' ? '備註（選填）' : '內容'),
                     TextField(
                       controller: contentController,
-                      minLines: 3,
-                      maxLines: 6,
+                      minLines: kind == 'task' ? 2 : 3,
+                      maxLines: kind == 'task' ? 3 : 6,
                       style: sans(14.5, h: 1.6),
                       keyboardType: TextInputType.multiline,
                       autocorrect: false,
@@ -2400,7 +2696,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                       ),
                     ),
 
-                    label('分類'),
+                    label(kind == 'task' ? '分類／標籤' : '分類'),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -2415,82 +2711,144 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                           .toList(),
                     ),
 
-                    label('優先程度'),
-                    Segmented(
-                      options: const ['高優先', '中優先', '低優先'],
-                      index: priorities.indexOf(priority),
-                      dots: priorities.map(priorityColor).toList(),
-                      onChanged: (i) => setS(() => priority = priorities[i]),
-                    ),
+                    if (kind == 'task') ...[
+                      label('優先程度'),
+                      Segmented(
+                        options: const ['高優先', '中優先', '低優先'],
+                        index: priorities.indexOf(priority),
+                        dots: priorities.map(priorityColor).toList(),
+                        onChanged: (i) => setS(() => priority = priorities[i]),
+                      ),
 
-                    label('截止日期與時間'),
-                    Pressable(
-                      scale: 0.99,
-                      onTap: pickDate,
-                      child: Container(
+                      label('截止日期與時間'),
+                      Pressable(
+                        scale: 0.99,
+                        onTap: pickDate,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 14,
+                          ),
+                          decoration: cardBox(color: JC.surface2, radius: 16),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.event_rounded,
+                                color: JC.gold,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  due.isEmpty ? '未設定' : _formatDueDateTime(due),
+                                  style: sans(
+                                    14.5,
+                                    c: due.isEmpty ? JC.muted : JC.ivory,
+                                    w: due.isEmpty
+                                        ? FontWeight.w400
+                                        : FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              if (due.isNotEmpty)
+                                GestureDetector(
+                                  onTap: () => setS(() => due = ''),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    color: JC.muted,
+                                    size: 20,
+                                  ),
+                                )
+                              else
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  color: JC.muted,
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 16,
-                          vertical: 14,
+                          vertical: 10,
                         ),
                         decoration: cardBox(color: JC.surface2, radius: 16),
                         child: Row(
                           children: [
-                            Icon(Icons.event_rounded, color: JC.gold, size: 20),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                due.isEmpty ? '未設定' : _formatDueDateTime(due),
-                                style: sans(
-                                  14.5,
-                                  c: due.isEmpty ? JC.muted : JC.ivory,
-                                  w: due.isEmpty
-                                      ? FontWeight.w400
-                                      : FontWeight.w600,
-                                ),
-                              ),
+                            Icon(
+                              Icons.notifications_active_outlined,
+                              color: sendNotifications ? JC.gold : JC.muted,
+                              size: 20,
                             ),
-                            if (due.isNotEmpty)
-                              GestureDetector(
-                                onTap: () => setS(() => due = ''),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  color: JC.muted,
-                                  size: 20,
-                                ),
-                              )
-                            else
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                color: JC.muted,
-                              ),
+                            const SizedBox(width: 12),
+                            Expanded(child: Text('發送通知', style: sans(14.5))),
+                            JSwitch(
+                              value: sendNotifications,
+                              onChanged: (value) =>
+                                  setS(() => sendNotifications = value),
+                            ),
                           ],
                         ),
                       ),
-                    ),
+                      if (sendNotifications) ...[
+                        label('通知時間'),
+                        Text('可複選提醒時間，也能新增自訂時間。', style: sans(12, c: JC.muted)),
+                        const SizedBox(height: 8),
+                        ...reminderOptions.map(
+                          (option) => CheckboxListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            controlAffinity: ListTileControlAffinity.trailing,
+                            activeColor: JC.gold,
+                            title: Text(option.value, style: sans(14)),
+                            value: reminderOffsets.contains(option.key),
+                            onChanged: (selected) => setS(() {
+                              if (selected == true) {
+                                reminderOffsets.add(option.key);
+                              } else {
+                                reminderOffsets.remove(option.key);
+                              }
+                            }),
+                          ),
+                        ),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: addCustomReminder,
+                            icon: Icon(Icons.add_rounded, color: JC.gold),
+                            label: Text('自訂時間…', style: sans(13, c: JC.gold)),
+                          ),
+                        ),
+                      ],
+                    ],
 
-                    const SizedBox(height: 14),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
+                    if (kind == 'note') ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        decoration: cardBox(color: JC.surface2, radius: 16),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.push_pin_outlined,
+                              color: JC.gold,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(child: Text('置頂', style: sans(14.5))),
+                            JSwitch(
+                              value: pinned,
+                              onChanged: (v) => setS(() => pinned = v),
+                            ),
+                          ],
+                        ),
                       ),
-                      decoration: cardBox(color: JC.surface2, radius: 16),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.push_pin_outlined,
-                            color: JC.gold,
-                            size: 20,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(child: Text('置頂', style: sans(14.5))),
-                          JSwitch(
-                            value: pinned,
-                            onChanged: (v) => setS(() => pinned = v),
-                          ),
-                        ],
-                      ),
-                    ),
+                    ],
 
                     const SizedBox(height: 26),
                     SizedBox(
@@ -2513,6 +2871,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                             due: due,
                             kind: kind,
                             pinned: pinned,
+                            sendNotifications: sendNotifications,
+                            notificationOffsets: reminderOffsets.toList()
+                              ..sort(),
                           );
                         },
                         style: FilledButton.styleFrom(
@@ -2524,10 +2885,29 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                         ),
                         child: Text(
                           '就這麼辦',
-                          style: sans(16, w: FontWeight.w700, ls: 3),
+                          style: sans(16, w: FontWeight.w700),
                         ),
                       ),
                     ),
+                    if (memo != null)
+                      Center(
+                        child: TextButton.icon(
+                          onPressed: () async {
+                            final confirmed = await confirmDelete(memo);
+                            if (!confirmed || !sheetContext.mounted) return;
+                            Navigator.pop(sheetContext);
+                            await deleteNow(memo);
+                          },
+                          icon: Icon(
+                            Icons.delete_outline_rounded,
+                            color: JC.crimson,
+                          ),
+                          label: Text(
+                            '刪除${kind == 'task' ? '命令' : '記事'}',
+                            style: sans(14, c: JC.crimson),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -2588,28 +2968,46 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               ],
             ),
           ),
-          if (!back) ...[
-            Pressable(
-              onTap: reminderEnabled
-                  ? showBossMessage
-                  : () => toast('角色訊息目前已關閉。'),
+          Tooltip(
+            message: '角色商店',
+            child: Pressable(
+              onTap: openPersonaShop,
               child: Container(
-                width: 42,
                 height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
                 decoration: cardBox(radius: 21),
-                child: Icon(
-                  reminderEnabled
-                      ? Icons.notifications_none_rounded
-                      : Icons.notifications_off_outlined,
-                  color: reminderEnabled ? JC.gold : JC.muted,
-                  size: 22,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.monetization_on_rounded,
+                      color: JC.gold,
+                      size: 19,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      '${personaProgress.coins}',
+                      style: sans(14, c: JC.gold),
+                    ),
+                  ],
                 ),
               ),
             ),
+          ),
+          if (!back) ...[
             const SizedBox(width: 10),
             Pressable(
               onTap: () => changePage(4),
-              child: const BossAvatar(size: 44),
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: JC.surface,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: JC.line),
+                ),
+                child: Icon(Icons.settings_outlined, color: JC.gold, size: 22),
+              ),
             ),
           ],
         ],
@@ -2746,7 +3144,69 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     );
   }
 
-  /// 任務列：圓形勾選 + 標題 + 分類 / 截止 + 優先標籤，可左滑刪除、長按選單
+  Widget memoMoreMenu(Memo memo) {
+    return Transform.translate(
+      offset: const Offset(6, 0),
+      child: PopupMenuButton<String>(
+        tooltip: '更多選項',
+        padding: EdgeInsets.zero,
+        color: JC.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: JC.line),
+        ),
+        child: SizedBox(
+          width: 30,
+          height: 30,
+          child: Icon(Icons.more_horiz_rounded, size: 21, color: JC.muted),
+        ),
+        onSelected: (action) {
+          if (action == 'edit') {
+            openEditor(memo: memo);
+          } else if (action == 'delete') {
+            requestDelete(memo);
+          } else if (action == 'focus') {
+            startFocusSession(memo);
+          }
+        },
+        itemBuilder: (_) => [
+          PopupMenuItem(
+            value: 'edit',
+            child: Row(
+              children: [
+                Icon(Icons.edit_outlined, size: 19, color: JC.ivory),
+                const SizedBox(width: 12),
+                Text('編輯', style: sans(14)),
+              ],
+            ),
+          ),
+          if (kindOf(memo) == 'task' && memo.isCompleted == 0)
+            PopupMenuItem(
+              value: 'focus',
+              child: Row(
+                children: [
+                  Icon(Icons.timer_outlined, size: 19, color: JC.gold),
+                  const SizedBox(width: 12),
+                  Text('開始專注', style: sans(14)),
+                ],
+              ),
+            ),
+          PopupMenuItem(
+            value: 'delete',
+            child: Row(
+              children: [
+                Icon(Icons.delete_outline_rounded, size: 19, color: JC.crimson),
+                const SizedBox(width: 12),
+                Text('刪除', style: sans(14, c: JC.crimson)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 任務列：圓形勾選、標題、分類、截止與優先標籤。
   Widget buildTaskTile(Memo m, int index) {
     final done = m.isCompleted == 1;
     final due = dueInfoOf(m);
@@ -2843,6 +3303,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                   ),
               ],
             ),
+            memoMoreMenu(m),
           ],
         ),
       ),
@@ -2873,7 +3334,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   }
 
   /// 記事卡片（雙欄瀑布流用）
-  Widget buildNoteCard(Memo m) {
+  Widget buildNoteCard(Memo m, {bool compact = false}) {
     final created = DateTime.tryParse(m.createdAt);
     final accent = catColor(m.category);
 
@@ -2883,9 +3344,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       onLongPress: () => showMemoActions(m),
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 9, 16, 16),
         decoration: cardBox(radius: 20),
         child: Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
@@ -2906,12 +3368,13 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 const Spacer(),
                 if (m.isPinned == 1)
                   Icon(Icons.push_pin_rounded, size: 14, color: JC.gold),
+                memoMoreMenu(m),
               ],
             ),
             const SizedBox(height: 12),
             Text(
               m.title,
-              maxLines: 3,
+              maxLines: compact ? 2 : 3,
               overflow: TextOverflow.ellipsis,
               style: serif(16, h: 1.4),
             ),
@@ -2919,9 +3382,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               const SizedBox(height: 8),
               Text(
                 m.content,
-                maxLines: 5,
+                maxLines: compact ? 2 : 5,
                 overflow: TextOverflow.ellipsis,
-                style: sans(12.5, c: JC.muted, h: 1.65),
+                style: sans(12.5, c: JC.muted, h: compact ? 1.5 : 1.65),
               ),
             ],
             if (created != null) ...[
@@ -3047,77 +3510,111 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   // ============================================================
 
   Widget buildCoachNudge(Memo? nextTask) {
-    final due = nextTask == null ? null : dueInfoOf(nextTask);
-    final line = nextTask == null
-        ? '「今天暫時沒待辦，正好。先把明天安排好。」'
-        : due?.overdue == true
-        ? '「${nextTask.title}逾期了。現在重新安排。」'
-        : '「${nextTask.title}先完成，其他的晚點再說。」';
+    final overdue = nextTask != null && (dueInfoOf(nextTask)?.overdue ?? false);
+    final message = nextTask == null
+        ? '今天先休息一下，或安排下一件事。'
+        : activePersona.isDuo
+        ? (overdue ? '我們一起重新安排這件事。' : '我們陪你一起完成這件事。')
+        : activePersona.id == 'bai'
+        ? (overdue ? '我們一起重新安排時間，好嗎？' : '慢慢來，我會陪著你。')
+        : (overdue ? '先重新安排期限，接著處理。' : '先完成這件，其他的稍後再說。');
 
     return Container(
-      height: 148,
-      clipBehavior: Clip.antiAlias,
-      decoration: cardBox(radius: 18),
-      child: Row(
-        children: [
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(width: 18, height: 2, color: JC.gold),
-                      const SizedBox(width: 8),
-                      Text('顧北辰・總裁指示', style: sans(10.5, c: JC.gold)),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        line,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: serif(14, w: FontWeight.w600, h: 1.5),
-                      ),
-                    ),
-                  ),
-                  if (nextTask != null)
-                    SizedBox(
-                      height: 28,
-                      child: TextButton.icon(
-                        onPressed: () => startFocusSession(nextTask),
-                        style: TextButton.styleFrom(
-                          padding: EdgeInsets.zero,
-                          foregroundColor: JC.gold,
-                          alignment: Alignment.centerLeft,
+      decoration: cardBox(radius: 20),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final imageWidth = (constraints.maxWidth * 0.38).clamp(90.0, 190.0);
+          return ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 158),
+              child: IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text('$bossName・今日提醒', style: sans(12, c: JC.gold)),
+                            const SizedBox(height: 7),
+                            Text(
+                              nextTask?.title ?? '今天沒有待辦',
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: serif(19, h: 1.3),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              message,
+                              style: sans(13, c: JC.muted, h: 1.45),
+                            ),
+                            if (nextTask != null) ...[
+                              const SizedBox(height: 12),
+                              OutlinedButton.icon(
+                                onPressed: () => startFocusSession(nextTask),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: JC.gold,
+                                  backgroundColor: JC.a(JC.gold, 0.1),
+                                  side: BorderSide(color: JC.a(JC.gold, 0.35)),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 9,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                icon: const Icon(
+                                  Icons.timer_outlined,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  '開始專注',
+                                  style: sans(13, c: JC.gold),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                        icon: const Icon(Icons.timer_outlined, size: 15),
-                        label: Text('開始專注', style: sans(11.5, c: JC.gold)),
                       ),
                     ),
-                ],
+                    SizedBox(
+                      width: imageWidth,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Positioned.fill(
+                            child: Image.asset(
+                              bossAsset,
+                              fit: BoxFit.cover,
+                              alignment: Alignment.topCenter,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-          SizedBox(
-            width: 108,
-            height: double.infinity,
-            child: bossPicture(
-              fit: BoxFit.cover,
-              alignment: Alignment.topCenter,
-            ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
 
-  Widget buildAffectionCard() {
-    final remaining = (nextAffectionTarget - affectionPoints).clamp(0, 999999);
+  Widget buildCoinCard() {
+    final next = bossPersonas.where(
+      (p) => !personaProgress.owned.contains(p.id),
+    );
+    final target = next.isEmpty ? null : next.first;
+    final remaining = target == null
+        ? 0
+        : (target.cost - personaProgress.coins).clamp(0, target.cost);
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 15, 16, 15),
       decoration: BoxDecoration(
@@ -3138,7 +3635,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                   shape: BoxShape.circle,
                 ),
                 child: Icon(
-                  Icons.workspace_premium_rounded,
+                  Icons.monetization_on_rounded,
                   color: JC.gold,
                   size: 21,
                 ),
@@ -3148,10 +3645,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('與顧北辰的默契', style: sans(12, c: JC.muted, ls: 1)),
+                    Text('金幣餘額', style: sans(12, c: JC.muted)),
                     const SizedBox(height: 3),
                     Text(
-                      affectionLevel,
+                      '目前角色 · $bossName',
                       style: serif(17, c: JC.ivory, w: FontWeight.w700),
                     ),
                   ],
@@ -3161,10 +3658,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Text(
-                    '$affectionPoints',
+                    '${personaProgress.coins}',
                     style: serif(22, c: JC.gold, w: FontWeight.w700),
                   ),
-                  Text('AFFECTION', style: sans(9, c: JC.muted, ls: 1.2)),
+                  Text('COINS', style: sans(9, c: JC.muted, ls: 1.2)),
                 ],
               ),
             ],
@@ -3173,7 +3670,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           ClipRRect(
             borderRadius: BorderRadius.circular(20),
             child: LinearProgressIndicator(
-              value: affectionProgress,
+              value: target == null
+                  ? 1
+                  : (personaProgress.coins / target.cost).clamp(0.0, 1.0),
               minHeight: 7,
               backgroundColor: JC.line,
               valueColor: AlwaysStoppedAnimation<Color>(JC.gold),
@@ -3181,13 +3680,155 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           Text(
-            affectionPoints >= 300
-                ? '已達最高階段，繼續累積你們的默契。'
-                : '距離下一階段還差 $remaining 點好感度',
+            target == null ? '所有角色已解鎖' : '距離解鎖${target.name}還差 $remaining 金幣',
             style: sans(11.5, c: JC.muted),
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: openPersonaShop,
+              icon: Icon(Icons.people_outline_rounded, color: JC.gold),
+              label: Text('角色商店', style: sans(13, c: JC.gold)),
+            ),
           ),
         ],
       ),
+    );
+  }
+
+  void openPersonaShop() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: JC.sheet,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+      ),
+      builder: (sheetContext) {
+        bool busy = false;
+        return StatefulBuilder(
+          builder: (context, setSheetState) => FractionallySizedBox(
+            heightFactor: 0.85,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: Text('角色商店', style: serif(24))),
+                    Text(
+                      '${personaProgress.coins} 金幣',
+                      style: sans(15, c: JC.gold),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.pop(sheetContext),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                for (final persona in bossPersonas)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 14),
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: cardBox(radius: 18),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.asset(
+                              persona.portrait,
+                              width: 88,
+                              height: 124,
+                              fit: BoxFit.cover,
+                              alignment: Alignment.topCenter,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(persona.name, style: serif(19)),
+                                const SizedBox(height: 4),
+                                Text(
+                                  persona.introduction,
+                                  style: sans(13, c: JC.muted, h: 1.4),
+                                ),
+                                const SizedBox(height: 8),
+                                if (personaProgress.selected == persona.id)
+                                  Text('使用中', style: sans(13, c: JC.gold))
+                                else
+                                  FilledButton(
+                                    onPressed:
+                                        busy ||
+                                            (!personaProgress.owned.contains(
+                                                  persona.id,
+                                                ) &&
+                                                personaProgress.coins <
+                                                    persona.cost)
+                                        ? null
+                                        : () async {
+                                            setSheetState(() => busy = true);
+                                            try {
+                                              if (personaProgress.owned
+                                                  .contains(persona.id)) {
+                                                final progress = await MemoStore
+                                                    .instance
+                                                    .selectPersona(persona.id);
+                                                if (progress != null) {
+                                                  await _applyPersonaProgress(
+                                                    progress,
+                                                  );
+                                                  if (sheetContext.mounted) {
+                                                    Navigator.pop(sheetContext);
+                                                    replaySplash();
+                                                  }
+                                                  return;
+                                                }
+                                              } else {
+                                                final progress = await MemoStore
+                                                    .instance
+                                                    .unlockPersona(persona);
+                                                if (progress != null) {
+                                                  await _applyPersonaProgress(
+                                                    progress,
+                                                  );
+                                                  toast(
+                                                    '已解鎖${persona.name}，可以切換角色了。',
+                                                  );
+                                                }
+                                              }
+                                            } catch (error) {
+                                              toast('角色設定失敗：$error');
+                                            } finally {
+                                              if (sheetContext.mounted) {
+                                                setSheetState(
+                                                  () => busy = false,
+                                                );
+                                              }
+                                            }
+                                          },
+                                    child: Text(
+                                      personaProgress.owned.contains(persona.id)
+                                          ? '切換角色'
+                                          : '解鎖 · ${persona.cost} 金幣',
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -3198,6 +3839,300 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     final c = da.compareTo(db);
     if (c != 0) return c;
     return priorityRank(a.priority).compareTo(priorityRank(b.priority));
+  }
+
+  Widget buildCalendarPage() {
+    const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+    final first = DateTime(visibleMonth.year, visibleMonth.month, 1);
+    final offset = first.weekday - 1;
+    final dayCount = DateTime(visibleMonth.year, visibleMonth.month + 1, 0).day;
+    final cellCount = ((offset + dayCount + 6) ~/ 7) * 7;
+    final selectedTasks =
+        tasks
+            .where(
+              (m) =>
+                  m.dueDate.isNotEmpty &&
+                  dueDayOf(m.dueDate) == ymd(selectedDay),
+            )
+            .toList()
+          ..sort(_cmpTask);
+    final pendingCount = selectedTasks.where((m) => m.isCompleted == 0).length;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 130),
+      children: [
+        buildHeader(title: '月曆', caption: '查看期限與每日安排'),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+          decoration: BoxDecoration(
+            color: JC.surface,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: JC.line),
+          ),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  _calendarMonthButton(
+                    Icons.chevron_left_rounded,
+                    () => setState(() {
+                      visibleMonth = DateTime(
+                        visibleMonth.year,
+                        visibleMonth.month - 1,
+                      );
+                      selectedDay = visibleMonth;
+                    }),
+                  ),
+                  Expanded(
+                    child: Text(
+                      '${visibleMonth.year} 年 ${visibleMonth.month} 月',
+                      textAlign: TextAlign.center,
+                      style: sans(17, w: FontWeight.w600),
+                    ),
+                  ),
+                  _calendarMonthButton(
+                    Icons.chevron_right_rounded,
+                    () => setState(() {
+                      visibleMonth = DateTime(
+                        visibleMonth.year,
+                        visibleMonth.month + 1,
+                      );
+                      selectedDay = visibleMonth;
+                    }),
+                  ),
+                ],
+              ),
+              Row(
+                children: weekdays
+                    .map(
+                      (day) => Expanded(
+                        child: Center(
+                          child: Text(day, style: sans(11, c: JC.muted)),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+              const SizedBox(height: 8),
+              ...List.generate(
+                cellCount ~/ 7,
+                (week) => Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Row(
+                    children: List.generate(7, (weekday) {
+                      final day = week * 7 + weekday - offset + 1;
+                      final inMonth = day >= 1 && day <= dayCount;
+                      final date = DateTime(
+                        visibleMonth.year,
+                        visibleMonth.month,
+                        day,
+                      );
+                      final active = inMonth && ymd(date) == ymd(selectedDay);
+                      final today = inMonth && ymd(date) == ymd(DateTime.now());
+                      final hasTask =
+                          inMonth &&
+                          tasks.any(
+                            (m) =>
+                                m.dueDate.isNotEmpty &&
+                                dueDayOf(m.dueDate) == ymd(date),
+                          );
+                      return Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: inMonth
+                              ? () => setState(() => selectedDay = date)
+                              : null,
+                          child: SizedBox(
+                            height: 44,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                AnimatedContainer(
+                                  duration: const Duration(milliseconds: 160),
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    color: active
+                                        ? JC.gold
+                                        : Colors.transparent,
+                                    shape: BoxShape.circle,
+                                    border: today && !active
+                                        ? Border.all(color: JC.gold, width: 1.2)
+                                        : null,
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    inMonth ? '$day' : '',
+                                    style: sans(
+                                      14,
+                                      c: active
+                                          ? JC.bg
+                                          : inMonth
+                                          ? JC.ivory
+                                          : JC.muted,
+                                      w: active || today
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Container(
+                                  width: 4.5,
+                                  height: 4.5,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: hasTask
+                                        ? (active ? JC.bg : JC.jade)
+                                        : Colors.transparent,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 22),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '${selectedDay.month} 月 ${selectedDay.day} 日',
+                style: sans(21, w: FontWeight.w700),
+              ),
+            ),
+            CupertinoButton(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              minimumSize: Size.zero,
+              borderRadius: BorderRadius.circular(16),
+              onPressed: () => setState(() {
+                selectedDay = DateTime.now();
+                visibleMonth = DateTime(selectedDay.year, selectedDay.month);
+              }),
+              child: Text(
+                '今天',
+                style: sans(13, c: JC.gold, w: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          selectedTasks.isEmpty
+              ? '沒有安排命令'
+              : '$pendingCount 項待辦 · ${selectedTasks.length - pendingCount} 項完成',
+          style: sans(13, c: JC.muted),
+        ),
+        const SizedBox(height: 12),
+        if (selectedTasks.isEmpty)
+          emptyState(
+            Icons.event_available_rounded,
+            '這天沒有命令',
+            '選擇有期限命令的日期，查看當日安排。',
+          )
+        else
+          Container(
+            decoration: BoxDecoration(
+              color: JC.surface,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: JC.line),
+            ),
+            child: Column(
+              children: List.generate(selectedTasks.length, (i) {
+                final memo = selectedTasks[i];
+                return Column(
+                  children: [
+                    _calendarTaskRow(memo),
+                    if (i != selectedTasks.length - 1)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 54),
+                        child: Divider(height: 1, color: JC.line),
+                      ),
+                  ],
+                );
+              }),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _calendarMonthButton(IconData icon, VoidCallback onPressed) {
+    return Material(
+      color: JC.surface2,
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onPressed,
+        child: SizedBox(
+          width: 38,
+          height: 38,
+          child: Icon(icon, size: 20, color: JC.gold),
+        ),
+      ),
+    );
+  }
+
+  Widget _calendarTaskRow(Memo memo) {
+    final date = DateTime.tryParse(memo.dueDate);
+    final dueTime = date == null
+        ? ''
+        : '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+    return CupertinoButton(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      minimumSize: Size.zero,
+      onPressed: () => openEditor(memo: memo),
+      child: Row(
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => toggleDone(memo),
+            child: Padding(
+              padding: const EdgeInsets.only(right: 12, top: 4, bottom: 4),
+              child: Icon(
+                memo.isCompleted == 1
+                    ? Icons.check_circle_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                color: memo.isCompleted == 1 ? JC.jade : JC.gold,
+                size: 22,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  memo.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: sans(
+                    15,
+                    w: FontWeight.w600,
+                    c: memo.isCompleted == 1 ? JC.muted : JC.ivory,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  [if (dueTime.isNotEmpty) dueTime, memo.category].join('　·　'),
+                  style: sans(12, c: JC.muted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Icon(Icons.chevron_right_rounded, color: JC.muted, size: 18),
+        ],
+      ),
+    );
   }
 
   Widget buildHome() {
@@ -3218,10 +4153,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       children: [
         buildHeader(eyebrow: dateLabel, title: greetingTitle),
         const SizedBox(height: 14),
-        Reveal(child: buildWeekPlanner()),
-        const SizedBox(height: 12),
         Reveal(child: buildCoachNudge(shown.isEmpty ? null : shown.first)),
-
         sectionHeader('待辦事項', action: '全部', onAction: () => changePage(2)),
         if (shown.isEmpty)
           Container(
@@ -3247,14 +4179,21 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         if (notes.isNotEmpty) ...[
           sectionHeader('最近記事', action: '全部', onAction: () => changePage(1)),
           SizedBox(
-            height: 168,
+            height:
+                190 *
+                math.max(1.0, MediaQuery.textScalerOf(context).scale(14) / 14),
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               clipBehavior: Clip.none,
               itemCount: notes.length,
               separatorBuilder: (_, __) => const SizedBox(width: 12),
-              itemBuilder: (context, i) =>
-                  SizedBox(width: 176, child: buildNoteCard(notes[i])),
+              itemBuilder: (context, i) => Align(
+                alignment: Alignment.topCenter,
+                child: SizedBox(
+                  width: 156,
+                  child: buildNoteCard(notes[i], compact: true),
+                ),
+              ),
             ),
           ),
         ],
@@ -3263,15 +4202,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   }
 
   // ============================================================
-  //  LIST PAGES (記事 / 命令 / 機密)
+  //  LIST PAGES (記事 / 命令)
   // ============================================================
 
   Widget buildListPage() {
-    final kind = currentIndex == 1
-        ? 'note'
-        : currentIndex == 2
-        ? 'task'
-        : 'inbox';
+    final kind = currentIndex == 2 ? 'task' : 'note';
 
     final q = searchText.trim().toLowerCase();
 
@@ -3291,24 +4226,18 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     String emptyCaption;
 
     if (kind == 'note') {
-      title = '私人記事';
+      title = '記事';
       caption = '共 ${allOfKind.length} 篇';
       emptyIcon = Icons.article_outlined;
       emptyTitle = '這裡空空如也';
       emptyCaption = '我不養閒人，也不留空白。\n去寫下第一篇。';
-    } else if (kind == 'task') {
+    } else {
       title = '執行命令';
       caption =
           '待辦 ${allOfKind.where((m) => m.isCompleted == 0).length} · 完成 ${allOfKind.where((m) => m.isCompleted == 1).length}';
       emptyIcon = Icons.gavel_outlined;
       emptyTitle = '沒有命令';
       emptyCaption = '一件任務都沒有？\n現在就下一道。';
-    } else {
-      title = '機密檔案';
-      caption = '共 ${allOfKind.length} 份';
-      emptyIcon = Icons.lock_outline_rounded;
-      emptyTitle = '保險箱是空的';
-      emptyCaption = '重要的想法，先放進來，\n我替你保管。';
     }
 
     if (kind == 'task') {
@@ -3336,16 +4265,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       );
     } else if (kind == 'note') {
       body = buildNoteGrid(list);
-    } else if (kind == 'task') {
-      body = Column(
-        children: List.generate(list.length, (i) => buildTaskTile(list[i], i)),
-      );
     } else {
       body = Column(
-        children: List.generate(
-          list.length,
-          (i) => buildSecretTile(list[i], i),
-        ),
+        children: List.generate(list.length, (i) => buildTaskTile(list[i], i)),
       );
     }
 
@@ -3493,7 +4415,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                     ? Icons.person_outline_rounded
                     : Icons.account_circle_outlined,
                 accountLabel,
-                subtitle: isGuest ? '命令保存在本機；訪客身分不適合換機還原' : '好感度會雲端備份；命令仍保存在本機',
+                subtitle: isGuest
+                    ? '命令保存在本機；訪客身分不適合換機還原'
+                    : '金幣與角色會雲端備份；命令仍保存在本機',
               ),
               settingRow(
                 isGuest ? Icons.login_rounded : Icons.logout_rounded,
@@ -3523,10 +4447,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           },
         ),
 
-        groupLabel('默契'),
-        buildAffectionCard(),
-
-        groupLabel('提醒與角色語氣'),
+        groupLabel('金幣與角色'),
+        buildCoinCard(),
+        groupLabel('提醒'),
         settingGroup([
           settingRow(
             Icons.notifications_none_outlined,
@@ -3550,26 +4473,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               },
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: 4, bottom: 10, top: 6),
-                  child: Text('回饋語氣', style: sans(12.5, c: JC.muted)),
-                ),
-                Segmented(
-                  options: const ['直接', '溫和'],
-                  index: gentleTone ? 1 : 0,
-                  onChanged: (i) {
-                    setState(() => gentleTone = i == 1);
-                    toast(i == 1 ? '回饋語氣已調整為溫和。' : '回饋語氣已調整為直接。');
-                  },
-                ),
-              ],
-            ),
-          ),
         ]),
 
         groupLabel('其他'),
@@ -3582,8 +4485,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             onTap: replaySplash,
           ),
           settingRow(
-            Icons.dark_mode_outlined,
+            appTheme.isDark
+                ? Icons.dark_mode_outlined
+                : Icons.light_mode_outlined,
             '深色模式',
+            subtitle: appTheme.isDark ? '目前使用深色模式' : '目前使用淺色模式',
             onTap: () => _setDarkMode(!appTheme.isDark),
             trailing: Switch.adaptive(
               value: appTheme.isDark,
@@ -3619,37 +4525,43 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     final selected = currentIndex == index;
 
     return Expanded(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => changePage(index),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 220),
-              width: selected ? 18 : 0,
-              height: 3,
-              margin: const EdgeInsets.only(bottom: 6),
-              decoration: BoxDecoration(
-                color: JC.crimson,
-                borderRadius: BorderRadius.circular(2),
+      child: Semantics(
+        selected: selected,
+        button: true,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => changePage(index),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+            color: selected
+                ? JC.a(JC.gold, JC.isDark ? 0.14 : 0.12)
+                : Colors.transparent,
+            child: Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(context).padding.bottom,
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    selected ? activeIcon : icon,
+                    size: 22,
+                    color: selected ? JC.gold : JC.muted,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    label,
+                    style: sans(
+                      10.5,
+                      c: selected ? JC.ivory : JC.muted,
+                      w: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ],
               ),
             ),
-            Icon(
-              selected ? activeIcon : icon,
-              size: 24,
-              color: selected ? JC.ivory : JC.muted,
-            ),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              style: sans(
-                10.5,
-                c: selected ? JC.ivory : JC.muted,
-                w: selected ? FontWeight.w700 : FontWeight.w500,
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -3666,12 +4578,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           Positioned.fill(
             top: 16,
             child: Container(
-              padding: EdgeInsets.only(bottom: bottom),
               decoration: BoxDecoration(
                 color: JC.nav,
                 border: Border(top: BorderSide(color: JC.line)),
               ),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   navItem(0, Icons.home_outlined, Icons.home_rounded, '首頁'),
                   navItem(
@@ -3684,9 +4596,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                   navItem(2, Icons.gavel_outlined, Icons.gavel_rounded, '命令'),
                   navItem(
                     3,
-                    Icons.lock_outline_rounded,
-                    Icons.lock_rounded,
-                    '機密',
+                    Icons.calendar_month_outlined,
+                    Icons.calendar_month_rounded,
+                    '月曆',
                   ),
                 ],
               ),
@@ -3772,6 +4684,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
 
     if (currentIndex == 0) return buildHome();
+    if (currentIndex == 3) return buildCalendarPage();
     if (currentIndex == 4) return buildSettings();
     return buildListPage();
   }
@@ -3802,11 +4715,15 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
 class FocusSessionScreen extends StatefulWidget {
   final Memo memo;
   final ValueChanged<bool> onRunningChanged;
+  final ValueChanged<String> onVoice;
+  final bool autoStart;
 
   const FocusSessionScreen({
     super.key,
     required this.memo,
     required this.onRunningChanged,
+    required this.onVoice,
+    this.autoStart = false,
   });
 
   @override
@@ -3819,17 +4736,37 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
   DateTime? _deadline;
   Timer? _timer;
   bool _running = false;
+  bool _started = false;
   bool _finished = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _start();
+      });
+    }
+  }
+
+  int get _secondsLeft {
+    final deadline = _deadline;
+    if (!_running || deadline == null) return _remaining;
+    return ((deadline.difference(DateTime.now()).inMilliseconds + 999) ~/ 1000)
+        .clamp(0, _minutes * 60);
+  }
 
   void _start() {
     setState(() {
       _running = true;
+      _started = true;
       _deadline = DateTime.now().add(Duration(seconds: _remaining));
     });
     widget.onRunningChanged(true);
+    widget.onVoice('audio/focus_start.mp3');
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      final left = _deadline!.difference(DateTime.now()).inSeconds;
+      final left = _secondsLeft;
       if (left <= 0) {
         setState(() => _remaining = 0);
         _finish();
@@ -3842,14 +4779,11 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
   void _pause() {
     _timer?.cancel();
     setState(() {
-      _remaining = _deadline!
-          .difference(DateTime.now())
-          .inSeconds
-          .clamp(0, 1 << 30)
-          .toInt();
+      _remaining = _secondsLeft;
       _running = false;
     });
     widget.onRunningChanged(false);
+    widget.onVoice('audio/focus_pause.mp3');
   }
 
   void _finish() {
@@ -3857,10 +4791,63 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
     _finished = true;
     _timer?.cancel();
     widget.onRunningChanged(false);
-    final elapsed = Duration(
-      seconds: (_minutes * 60 - _remaining).clamp(0, _minutes * 60).toInt(),
-    );
+    widget.onVoice('audio/focus_end.mp3');
+    final elapsed = Duration(seconds: _minutes * 60 - _secondsLeft);
     Navigator.of(context).pop(elapsed);
+  }
+
+  Future<void> _reset() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('重新計時？'),
+        content: const Text('目前這次的專注時間將不會記錄。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('重新計時'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    _timer?.cancel();
+    widget.onRunningChanged(false);
+    setState(() {
+      _running = false;
+      _started = false;
+      _deadline = null;
+      _remaining = _minutes * 60;
+    });
+  }
+
+  Future<void> _close() async {
+    if (_started) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('結束專注？'),
+          content: const Text('關閉後這次的時間不會記錄。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('繼續專注'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('結束'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      widget.onVoice('audio/focus_end.mp3');
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   @override
@@ -3878,131 +4865,185 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final progress = _remaining / (_minutes * 60);
     return Scaffold(
       backgroundColor: JC.bg,
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Align(
-                alignment: Alignment.centerLeft,
-                child: IconButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: Icon(Icons.close_rounded, color: JC.muted),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '專注監工',
-                textAlign: TextAlign.center,
-                style: sans(13, c: JC.gold, ls: 3),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                widget.memo.title,
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: serif(24),
-              ),
-              const SizedBox(height: 14),
-              Container(
-                height: 132,
-                width: double.infinity,
-                clipBehavior: Clip.antiAlias,
-                decoration: BoxDecoration(
-                  color: JC.surface,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: JC.line),
-                ),
-                child: Center(
-                  child: bossPicture(
-                    height: 132,
-                    fit: BoxFit.fitHeight,
-                    alignment: Alignment.topCenter,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '關閉',
+                    onPressed: _close,
+                    icon: Icon(Icons.close_rounded, color: JC.muted),
                   ),
-                ),
-              ),
-              const Spacer(),
-              Center(
-                child: Container(
-                  width: 210,
-                  height: 210,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: JC.a(JC.gold, .55), width: 2),
-                    boxShadow: [
-                      BoxShadow(color: JC.a(JC.gold, .1), blurRadius: 32),
-                    ],
-                  ),
-                  child: Center(
+                  Expanded(
                     child: Text(
-                      _clock,
-                      style: serif(48, c: JC.gold, w: FontWeight.w600),
+                      '專注計時',
+                      textAlign: TextAlign.center,
+                      style: serif(19),
+                    ),
+                  ),
+                  if (_started)
+                    IconButton(
+                      tooltip: '重新計時',
+                      onPressed: _reset,
+                      icon: Icon(Icons.restart_alt_rounded, color: JC.muted),
+                    )
+                  else
+                    const SizedBox(width: 48),
+                ],
+              ),
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: Column(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: cardBox(radius: 18),
+                          child: Row(
+                            children: [
+                              const BossAvatar(size: 44),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('專注命令', style: sans(12, c: JC.muted)),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      widget.memo.title,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: sans(17),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 26),
+                        SizedBox(
+                          width: 190,
+                          height: 190,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              SizedBox.expand(
+                                child: CircularProgressIndicator(
+                                  value: progress.clamp(0.0, 1.0),
+                                  strokeWidth: 5,
+                                  strokeCap: StrokeCap.round,
+                                  backgroundColor: JC.line,
+                                  color: JC.gold,
+                                ),
+                              ),
+                              Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(_clock, style: serif(43, c: JC.gold)),
+                                  Text(
+                                    _running
+                                        ? '專注中'
+                                        : _started
+                                        ? '已暫停'
+                                        : '準備開始',
+                                    style: sans(13, c: JC.muted),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 26),
+                        if (!_started) ...[
+                          Text('選擇專注時間', style: sans(15)),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [5, 15, 25, 45]
+                                .map(
+                                  (minute) => ChoiceChip(
+                                    label: Text('$minute 分鐘'),
+                                    selected: _minutes == minute,
+                                    onSelected: (_) => setState(() {
+                                      _minutes = minute;
+                                      _remaining = minute * 60;
+                                    }),
+                                    selectedColor: JC.gold,
+                                    backgroundColor: JC.surface,
+                                    labelStyle: sans(
+                                      12,
+                                      c: _minutes == minute ? JC.bg : JC.ivory,
+                                    ),
+                                    side: BorderSide(color: JC.line),
+                                  ),
+                                )
+                                .toList(),
+                          ),
+                        ] else
+                          Text(
+                            '專注滿 1 分鐘可記錄並獲得 5 金幣。',
+                            textAlign: TextAlign.center,
+                            style: sans(13, c: JC.muted),
+                          ),
+                      ],
                     ),
                   ),
                 ),
               ),
-              const SizedBox(height: 24),
-              if (!_running)
-                Wrap(
-                  alignment: WrapAlignment.center,
-                  spacing: 8,
-                  children: [5, 15, 25, 45]
-                      .map(
-                        (minute) => ChoiceChip(
-                          label: Text('$minute 分鐘'),
-                          selected: _minutes == minute,
-                          onSelected: _running
-                              ? null
-                              : (_) => setState(() {
-                                  _minutes = minute;
-                                  _remaining = minute * 60;
-                                }),
-                          selectedColor: JC.gold,
-                          backgroundColor: JC.surface,
-                          labelStyle: sans(
-                            12,
-                            c: _minutes == minute ? JC.bg : JC.ivory,
-                          ),
-                          side: BorderSide(color: JC.line),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 10, 24, 12),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _running ? _pause : _start,
+                      icon: Icon(
+                        _running
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                      ),
+                      label: Text(
+                        _running
+                            ? '暫停'
+                            : _started
+                            ? '繼續專注'
+                            : '開始專注',
+                      ),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: JC.gold,
+                        foregroundColor: JC.bg,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
                         ),
-                      )
-                      .toList(),
-                ),
-              const Spacer(),
-              Text(
-                _running ? '把注意力留給眼前這件事。' : '期間切出 App 回來，他會發現。',
-                textAlign: TextAlign.center,
-                style: sans(13, c: JC.muted),
-              ),
-              const SizedBox(height: 14),
-              FilledButton.icon(
-                onPressed: _running ? _pause : _start,
-                icon: Icon(
-                  _running ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                ),
-                label: Text(_running ? '暫停專注' : '開始專注'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: JC.gold,
-                  foregroundColor: JC.bg,
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
+                      ),
+                    ),
+                    if (_started)
+                      TextButton(
+                        onPressed: _finish,
+                        child: Text('完成並記錄專注', style: sans(14, c: JC.ivory)),
+                      ),
+                  ],
                 ),
               ),
-              if (_remaining < _minutes * 60) ...[
-                const SizedBox(height: 8),
-                TextButton(
-                  onPressed: _finish,
-                  child: Text('完成並記錄專注', style: sans(13, c: JC.ivory)),
-                ),
-              ],
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

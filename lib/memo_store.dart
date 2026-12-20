@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
+import 'boss_persona.dart';
+
 // ==========================================
 // 備忘錄資料模型
 // ==========================================
@@ -29,6 +31,7 @@ class Memo {
   final int reminderEnabled;
   final String? reminderTime;
   final String reminderRepeat;
+  final String notificationOffsets;
 
   const Memo({
     this.id,
@@ -48,6 +51,7 @@ class Memo {
     this.reminderEnabled = 0,
     this.reminderTime,
     this.reminderRepeat = 'none',
+    this.notificationOffsets = '[1440,60]',
   });
 
   // 將備忘錄轉換成資料庫 Map
@@ -69,6 +73,7 @@ class Memo {
       'reminderEnabled': reminderEnabled,
       'reminderTime': reminderTime,
       'reminderRepeat': reminderRepeat,
+      'notificationOffsets': notificationOffsets,
     };
 
     if (includeId && id != null) {
@@ -98,6 +103,7 @@ class Memo {
       reminderEnabled: map['reminderEnabled'] as int? ?? 0,
       reminderTime: map['reminderTime'] as String?,
       reminderRepeat: map['reminderRepeat'] as String? ?? 'none',
+      notificationOffsets: map['notificationOffsets'] as String? ?? '[1440,60]',
     );
   }
 
@@ -120,6 +126,7 @@ class Memo {
     String? reminderTime,
     bool clearReminderTime = false,
     String? reminderRepeat,
+    String? notificationOffsets,
     bool clearCoverImage = false,
   }) {
     return Memo(
@@ -142,6 +149,7 @@ class Memo {
           ? null
           : (reminderTime ?? this.reminderTime),
       reminderRepeat: reminderRepeat ?? this.reminderRepeat,
+      notificationOffsets: notificationOffsets ?? this.notificationOffsets,
     );
   }
 }
@@ -216,7 +224,7 @@ class MemoStore {
 
     return openDatabase(
       path,
-      version: 5,
+      version: 8,
 
       // 啟用外鍵功能
       onConfigure: (db) async {
@@ -230,6 +238,8 @@ class MemoStore {
         await _createMemoLinksTable(db);
         await _createAffectionTables(db);
         await _createFocusSessionsTable(db);
+        await _createPersonaTables(db);
+        await _createNotificationStateTable(db);
       },
 
       // 舊資料庫升級
@@ -281,6 +291,18 @@ class MemoStore {
         if (oldVersion < 5) {
           await _createFocusSessionsTable(db);
         }
+
+        if (oldVersion < 6) {
+          await db.execute(
+            "ALTER TABLE memos ADD COLUMN notificationOffsets TEXT NOT NULL DEFAULT '[1440,60]'",
+          );
+        }
+        if (oldVersion < 7) {
+          await _createPersonaTables(db);
+        }
+        if (oldVersion < 8) {
+          await _createNotificationStateTable(db);
+        }
       },
     );
   }
@@ -288,6 +310,19 @@ class MemoStore {
   // ==========================================
   // 建立資料表
   // ==========================================
+
+  static Future<void> _createNotificationStateTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS notification_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        progressDirty INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.insert('notification_state', {
+      'id': 1,
+      'progressDirty': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
 
   static Future<void> _createMemosTable(DatabaseExecutor db) async {
     await db.execute('''
@@ -310,7 +345,8 @@ class MemoStore {
         completedAt TEXT,
         reminderEnabled INTEGER NOT NULL DEFAULT 0,
         reminderTime TEXT,
-        reminderRepeat TEXT NOT NULL DEFAULT 'none'
+        reminderRepeat TEXT NOT NULL DEFAULT 'none',
+        notificationOffsets TEXT NOT NULL DEFAULT '[1440,60]'
       )
     ''');
   }
@@ -343,6 +379,22 @@ class MemoStore {
           ON DELETE CASCADE
       )
     ''');
+  }
+
+  static Future<void> _createPersonaTables(DatabaseExecutor db) async {
+    await db.execute(
+      "ALTER TABLE user_affection ADD COLUMN selectedPersona TEXT NOT NULL DEFAULT 'gu'",
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS persona_unlocks (
+        personaId TEXT PRIMARY KEY,
+        unlockedAt TEXT NOT NULL
+      )
+    ''');
+    await db.insert('persona_unlocks', {
+      'personaId': guPersona.id,
+      'unlockedAt': DateTime.now().toIso8601String(),
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
   static Future<void> _createAffectionTables(DatabaseExecutor db) async {
@@ -413,6 +465,44 @@ class MemoStore {
     return db.delete('memos', where: 'id = ?', whereArgs: [id]);
   }
 
+  Future<Memo?> fetchMemo(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'memos',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Memo.fromMap(rows.first);
+  }
+
+  Future<void> setNotificationSnooze(int id, DateTime time) async {
+    final db = await database;
+    await db.update(
+      'memos',
+      {'reminderTime': time.toIso8601String()},
+      where: 'id = ? AND isCompleted = 0',
+      whereArgs: [id],
+    );
+  }
+
+  Future<bool> hasPendingNotificationProgress() async {
+    final db = await database;
+    final rows = await db.query(
+      'notification_state',
+      where: 'id = 1',
+      limit: 1,
+    );
+    return rows.isNotEmpty && rows.first['progressDirty'] == 1;
+  }
+
+  Future<void> clearPendingNotificationProgress() async {
+    final db = await database;
+    await db.update('notification_state', {
+      'progressDirty': 0,
+    }, where: 'id = 1');
+  }
+
   Future<List<Memo>> fetchMemos() async {
     final db = await database;
 
@@ -422,6 +512,17 @@ class MemoStore {
     );
 
     return rows.map((row) => Memo.fromMap(row)).toList();
+  }
+
+  /// 將舊版「機密檔案」資料保留並歸入記事，不刪除任何內容。
+  Future<void> migrateInboxToNotes() async {
+    final db = await database;
+    await db.update(
+      'memos',
+      {'isInbox': 0, 'memoType': 'note'},
+      where: 'isInbox = ?',
+      whereArgs: [1],
+    );
   }
 
   // 取得收集箱內容
@@ -470,7 +571,87 @@ class MemoStore {
     );
   }
 
-  /// 取得目前好感度；第一次使用時會建立初始資料。
+  Future<PersonaProgress> _readPersonaProgress(DatabaseExecutor db) async {
+    final rows = await db.query(
+      'user_affection',
+      columns: ['affectionPoints', 'selectedPersona'],
+      where: 'id = 1',
+      limit: 1,
+    );
+    final unlocks = await db.query('persona_unlocks', columns: ['personaId']);
+    final owned = <String>{
+      guPersona.id,
+      for (final row in unlocks) row['personaId'] as String,
+    };
+    final selected = rows.first['selectedPersona'] as String? ?? guPersona.id;
+    return PersonaProgress(
+      coins: rows.first['affectionPoints'] as int? ?? 0,
+      owned: owned,
+      selected: owned.contains(selected) ? selected : guPersona.id,
+    );
+  }
+
+  Future<PersonaProgress> fetchPersonaProgress() async {
+    return _readPersonaProgress(await database);
+  }
+
+  /// 還原雲端進度時一起更新餘額、已解鎖角色與目前角色。
+  Future<void> setPersonaProgress(PersonaProgress progress) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final validIds = bossPersonas.map((p) => p.id).toSet();
+      final owned = progress.owned.intersection(validIds)..add(guPersona.id);
+      final selected = owned.contains(progress.selected)
+          ? progress.selected
+          : guPersona.id;
+      await txn.update('user_affection', {
+        'affectionPoints': math.max(0, progress.coins),
+        'selectedPersona': selected,
+        'updatedAt': DateTime.now().toIso8601String(),
+      }, where: 'id = 1');
+      await txn.delete('persona_unlocks');
+      for (final id in owned) {
+        await txn.insert('persona_unlocks', {
+          'personaId': id,
+          'unlockedAt': DateTime.now().toIso8601String(),
+        });
+      }
+    });
+  }
+
+  /// 在同一筆交易扣除金幣並永久解鎖角色，避免重複扣款。
+  Future<PersonaProgress?> unlockPersona(BossPersona persona) async {
+    final db = await database;
+    return db.transaction<PersonaProgress?>((txn) async {
+      final progress = await _readPersonaProgress(txn);
+      if (progress.owned.contains(persona.id)) return progress;
+      if (progress.coins < persona.cost) return null;
+      await txn.rawUpdate(
+        'UPDATE user_affection SET affectionPoints = affectionPoints - ?, updatedAt = ? WHERE id = 1',
+        [persona.cost, DateTime.now().toIso8601String()],
+      );
+      await txn.insert('persona_unlocks', {
+        'personaId': persona.id,
+        'unlockedAt': DateTime.now().toIso8601String(),
+      });
+      return _readPersonaProgress(txn);
+    });
+  }
+
+  Future<PersonaProgress?> selectPersona(String id) async {
+    final db = await database;
+    return db.transaction<PersonaProgress?>((txn) async {
+      final progress = await _readPersonaProgress(txn);
+      if (!progress.owned.contains(id)) return null;
+      await txn.update('user_affection', {
+        'selectedPersona': id,
+        'updatedAt': DateTime.now().toIso8601String(),
+      }, where: 'id = 1');
+      return _readPersonaProgress(txn);
+    });
+  }
+
+  /// 取得金幣餘額；沿用原有好感度欄位以保留舊資料。
   Future<int> fetchAffectionPoints() async {
     final db = await database;
     await db.insert('user_affection', {
@@ -500,14 +681,30 @@ class MemoStore {
     }, where: 'id = 1');
   }
 
-  /// 完成任務時更新完成時間。準時 +10，逾期 -5；每個任務只結算一次。
-  Future<int> completeMemoAndAward(int memoId, String dueDate) async {
+  /// 完成任務時更新完成時間。準時 +10 金幣，逾期 +5；每個任務只結算一次。
+  Future<int> completeMemoAndAward(
+    int memoId,
+    String dueDate, {
+    bool fromNotification = false,
+  }) async {
     final db = await database;
     return db.transaction<int>((txn) async {
       final now = DateTime.now();
+      final rows = await txn.query(
+        'memos',
+        columns: ['isCompleted'],
+        where: 'id = ?',
+        whereArgs: [memoId],
+        limit: 1,
+      );
+      if (rows.isEmpty || rows.first['isCompleted'] == 1) return 0;
       await txn.update(
         'memos',
-        {'isCompleted': 1, 'completedAt': now.toIso8601String()},
+        {
+          'isCompleted': 1,
+          'completedAt': now.toIso8601String(),
+          'reminderTime': null,
+        },
         where: 'id = ?',
         whereArgs: [memoId],
       );
@@ -530,14 +727,7 @@ class MemoStore {
           (isDateOnly
               ? dueDate.compareTo(today) >= 0
               : !parsedDue.isBefore(now));
-      final balanceRows = await txn.query(
-        'user_affection',
-        columns: ['affectionPoints'],
-        where: 'id = 1',
-        limit: 1,
-      );
-      final balance = (balanceRows.first['affectionPoints'] as int?) ?? 0;
-      final points = isOnTime ? 10 : -math.min(5, balance);
+      final points = isOnTime ? 10 : 5;
       await txn.insert('affection_logs', {
         'memoId': memoId,
         'pointsChange': points,
@@ -548,6 +738,11 @@ class MemoStore {
         'UPDATE user_affection SET affectionPoints = MAX(0, affectionPoints + ?), updatedAt = ? WHERE id = 1',
         [points, now.toIso8601String()],
       );
+      if (fromNotification) {
+        await txn.update('notification_state', {
+          'progressDirty': 1,
+        }, where: 'id = 1');
+      }
       return points;
     });
   }

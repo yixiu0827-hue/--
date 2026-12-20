@@ -6,11 +6,19 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import 'firebase_options.dart';
+import 'boss_persona.dart';
+
+/// 以 `--dart-define=WINDOWS_GOOGLE_OAUTH_CLIENT_ID=...` 注入桌面 OAuth 用戶端 ID。
+const String windowsGoogleOAuthClientId = String.fromEnvironment(
+  'WINDOWS_GOOGLE_OAUTH_CLIENT_ID',
+);
 
 class CloudAffectionSnapshot {
   final int? points;
+  final Set<String> owned;
+  final String selected;
 
-  const CloudAffectionSnapshot(this.points);
+  const CloudAffectionSnapshot(this.points, this.owned, this.selected);
 }
 
 /// Firebase 尚未完成平台設定時，訪客仍可進入本機版 App。
@@ -25,6 +33,7 @@ class AuthService {
   bool firebaseReady = false;
   String? initializationError;
   bool _googleInitialized = false;
+  Future<void> _progressWriteQueue = Future<void>.value();
 
   User? get currentUser =>
       firebaseReady ? FirebaseAuth.instance.currentUser : null;
@@ -66,25 +75,32 @@ class AuthService {
     if (!firebaseReady) {
       throw StateError('Firebase 尚未完成設定，請先完成 Firebase 平台設定。');
     }
-    if (kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux) {
+    final isWindows = defaultTargetPlatform == TargetPlatform.windows;
+    if (isWindows && windowsGoogleOAuthClientId.trim().isEmpty) {
+      throw StateError(
+        '尚未設定 Windows Google 登入。請建立 Google Cloud「桌面應用程式」OAuth Client ID，並以 WINDOWS_GOOGLE_OAUTH_CLIENT_ID 傳入。',
+      );
+    }
+    if (kIsWeb || defaultTargetPlatform == TargetPlatform.linux) {
       throw UnsupportedError('Google 登入請在 iOS 或 Android 手機版本使用。');
     }
 
-    final google = GoogleSignIn.instance;
-    if (!_googleInitialized) {
-      await google.initialize();
-      _googleInitialized = true;
-    }
-
-    final account = await google.authenticate();
-    final idToken = account.authentication.idToken;
-    if (idToken == null || idToken.isEmpty) {
+    final google = GoogleSignIn();
+    final account = await google.signIn();
+    if (account == null) throw StateError('已取消 Google 登入。');
+    final googleAuth = await account.authentication;
+    _googleInitialized = true;
+    final idToken = googleAuth.idToken;
+    final accessToken = googleAuth.accessToken;
+    if ((idToken == null || idToken.isEmpty) &&
+        (accessToken == null || accessToken.isEmpty)) {
       throw StateError('Google 沒有提供登入憑證，請確認 Firebase 的 Google 登入設定。');
     }
 
-    final credential = GoogleAuthProvider.credential(idToken: idToken);
+    final credential = GoogleAuthProvider.credential(
+      idToken: idToken,
+      accessToken: accessToken,
+    );
     final auth = FirebaseAuth.instance;
     final current = auth.currentUser;
     late final UserCredential result;
@@ -130,34 +146,42 @@ class AuthService {
           .collection('users')
           .doc(user.uid)
           .get();
-      final points = snapshot.data()?['affectionPoints'];
-      return CloudAffectionSnapshot(points is num ? points.toInt() : null);
+      final data = snapshot.data();
+      final points = data?['coins'] ?? data?['affectionPoints'];
+      final owned = data?['ownedPersonas'];
+      return CloudAffectionSnapshot(
+        points is num ? points.toInt() : null,
+        owned is List ? owned.whereType<String>().toSet() : {guPersona.id},
+        data?['selectedPersona'] as String? ?? guPersona.id,
+      );
     } catch (error) {
       debugPrint('讀取雲端好感度失敗：$error');
       return null;
     }
   }
 
-  Future<void> saveCloudAffectionPoints(int points) async {
+  Future<void> saveCloudPersonaProgress(
+    PersonaProgress progress, {
+    bool throwOnError = false,
+  }) {
     final user = currentUser;
-    if (!firebaseReady || user == null) return;
-    try {
-      final level = points >= 300
-          ? '專屬默契'
-          : points >= 150
-          ? '高度信任'
-          : points >= 50
-          ? '逐漸熟悉'
-          : '初步合作';
-      await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
-        'affectionPoints': points,
-        'affectionLevel': level,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (error) {
-      // SQLite 仍是本機快取；短暫連線失敗不阻止任務完成。
-      debugPrint('寫入雲端好感度失敗：$error');
-    }
+    if (!firebaseReady || user == null) return Future<void>.value();
+    final operation = _progressWriteQueue.then((_) async {
+      try {
+        await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
+          'coins': progress.coins,
+          'affectionPoints': progress.coins,
+          'ownedPersonas': progress.owned.toList(),
+          'selectedPersona': progress.selected,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      } catch (error) {
+        debugPrint('寫入雲端角色進度失敗：$error');
+        if (throwOnError) rethrow;
+      }
+    });
+    _progressWriteQueue = operation;
+    return operation;
   }
 
   Future<void> signOut() async {
@@ -165,7 +189,7 @@ class AuthService {
     await FirebaseAuth.instance.signOut();
     if (_googleInitialized) {
       try {
-        await GoogleSignIn.instance.signOut();
+        await GoogleSignIn().signOut();
       } on PlatformException catch (error) {
         debugPrint('Google 登出提示：${error.message}');
       }
