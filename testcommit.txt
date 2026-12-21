@@ -1,2 +1,2 @@
-here is a new message to test commit 456456456456456
+here is a new 123123123 message to test commit 123123123123123
 
