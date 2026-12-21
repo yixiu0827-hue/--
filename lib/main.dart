@@ -2474,69 +2474,16 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             }
 
             Future<void> addCustomReminder() async {
-              final minutesController = TextEditingController(text: '30');
-              String unit = '分鐘';
-              final result = await showDialog<int>(
+              final result = await showModalBottomSheet<int>(
                 context: context,
-                builder: (dialogContext) => StatefulBuilder(
-                  builder: (dialogContext, setDialogState) => AlertDialog(
-                    backgroundColor: JC.sheet,
-                    title: Text('自訂提醒時間', style: serif(19)),
-                    content: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        TextField(
-                          controller: minutesController,
-                          keyboardType: TextInputType.number,
-                          decoration: InputDecoration(
-                            labelText: '截止前多久提醒',
-                            labelStyle: sans(13, c: JC.muted),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        DropdownButtonFormField<String>(
-                          initialValue: unit,
-                          decoration: InputDecoration(
-                            labelText: '單位',
-                            labelStyle: sans(13, c: JC.muted),
-                          ),
-                          items: const ['分鐘', '小時', '天', '週']
-                              .map(
-                                (value) => DropdownMenuItem(
-                                  value: value,
-                                  child: Text(value),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (value) =>
-                              setDialogState(() => unit = value ?? '分鐘'),
-                        ),
-                      ],
-                    ),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(dialogContext),
-                        child: const Text('取消'),
-                      ),
-                      TextButton(
-                        onPressed: () {
-                          final amount = int.tryParse(minutesController.text);
-                          if (amount == null || amount <= 0) return;
-                          final multiplier = switch (unit) {
-                            '小時' => 60,
-                            '天' => 1440,
-                            '週' => 10080,
-                            _ => 1,
-                          };
-                          Navigator.pop(dialogContext, amount * multiplier);
-                        },
-                        child: const Text('加入'),
-                      ),
-                    ],
-                  ),
+                isScrollControlled: true,
+                useSafeArea: true,
+                backgroundColor: JC.surface,
+                shape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
                 ),
+                builder: (_) => const _CustomReminderSheet(),
               );
-              minutesController.dispose();
               if (result != null) setS(() => reminderOffsets.add(result));
             }
 
@@ -3612,9 +3559,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       (p) => !personaProgress.owned.contains(p.id),
     );
     final target = next.isEmpty ? null : next.first;
-    final remaining = target == null
-        ? 0
-        : (target.cost - personaProgress.coins).clamp(0, target.cost);
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 15, 16, 15),
       decoration: BoxDecoration(
@@ -3677,11 +3621,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               backgroundColor: JC.line,
               valueColor: AlwaysStoppedAnimation<Color>(JC.gold),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            target == null ? '所有角色已解鎖' : '距離解鎖${target.name}還差 $remaining 金幣',
-            style: sans(11.5, c: JC.muted),
           ),
           Align(
             alignment: Alignment.centerRight,
@@ -3846,7 +3785,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     final first = DateTime(visibleMonth.year, visibleMonth.month, 1);
     final offset = first.weekday - 1;
     final dayCount = DateTime(visibleMonth.year, visibleMonth.month + 1, 0).day;
-    final cellCount = ((offset + dayCount + 6) ~/ 7) * 7;
+    final weekCount = (offset + dayCount + 6) ~/ 7;
     final selectedTasks =
         tasks
             .where(
@@ -3903,6 +3842,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
               Row(
                 children: weekdays
                     .map(
@@ -3916,7 +3856,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 8),
               ...List.generate(
-                cellCount ~/ 7,
+                weekCount,
                 (week) => Padding(
                   padding: const EdgeInsets.only(bottom: 2),
                   child: Row(
@@ -3944,14 +3884,14 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                               ? () => setState(() => selectedDay = date)
                               : null,
                           child: SizedBox(
-                            height: 44,
+                            height: 240 / weekCount - 2,
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 AnimatedContainer(
                                   duration: const Duration(milliseconds: 160),
-                                  width: 34,
-                                  height: 34,
+                                  width: 32,
+                                  height: 32,
                                   decoration: BoxDecoration(
                                     color: active
                                         ? JC.gold
@@ -3977,7 +3917,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                                     ),
                                   ),
                                 ),
-                                const SizedBox(height: 2),
+                                const SizedBox(height: 1),
                                 Container(
                                   width: 4.5,
                                   height: 4.5,
@@ -4122,7 +4062,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  [if (dueTime.isNotEmpty) dueTime, memo.category].join('　·　'),
+                  [if (dueTime.isNotEmpty) dueTime, memo.category].join(' · '),
                   style: sans(12, c: JC.muted),
                 ),
               ],
@@ -4480,7 +4420,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           settingRow(
             Icons.theaters_outlined,
             '重播總裁登場',
-            subtitle: '再看一次他怎麼出場',
             trailing: Icon(Icons.chevron_right_rounded, color: JC.muted),
             onTap: replaySplash,
           ),
@@ -4546,14 +4485,14 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 children: [
                   Icon(
                     selected ? activeIcon : icon,
-                    size: 22,
+                    size: 27,
                     color: selected ? JC.gold : JC.muted,
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Text(
                     label,
                     style: sans(
-                      10.5,
+                      13,
                       c: selected ? JC.ivory : JC.muted,
                       w: selected ? FontWeight.w700 : FontWeight.w500,
                     ),
@@ -4712,6 +4651,144 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   }
 }
 
+class _CustomReminderSheet extends StatefulWidget {
+  const _CustomReminderSheet();
+
+  @override
+  State<_CustomReminderSheet> createState() => _CustomReminderSheetState();
+}
+
+class _CustomReminderSheetState extends State<_CustomReminderSheet> {
+  final _amount = TextEditingController(text: '30');
+  String _unit = '分鐘';
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    super.dispose();
+  }
+
+  int? get _value {
+    final value = int.tryParse(_amount.text);
+    return value != null && value > 0 && value <= 9999 ? value : null;
+  }
+
+  void _step(int delta) {
+    final next = ((_value ?? 1) + delta).clamp(1, 9999);
+    final text = next.toString();
+    _amount.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    setState(() {});
+  }
+
+  void _submit() {
+    final value = _value;
+    if (value == null) return;
+    final multiplier = switch (_unit) {
+      '小時' => 60,
+      '天' => 1440,
+      '週' => 10080,
+      _ => 1,
+    };
+    Navigator.of(context).pop(value * multiplier);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboard = MediaQuery.of(context).viewInsets.bottom;
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(22, 20, 22, 20 + keyboard),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(child: Text('自訂提醒時間', style: sans(20, w: FontWeight.w700))),
+                IconButton(
+                  tooltip: '關閉',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: Icon(Icons.close_rounded, color: JC.muted),
+                ),
+              ],
+            ),
+            Text('在截止前多久提醒你？', style: sans(14, c: JC.muted)),
+            const SizedBox(height: 20),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: cardBox(color: JC.surface2, radius: 16),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '減少',
+                    onPressed: () => _step(-1),
+                    icon: Icon(Icons.remove_rounded, color: JC.gold),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: _amount,
+                      keyboardType: TextInputType.number,
+                      textAlign: TextAlign.center,
+                      style: sans(22, w: FontWeight.w600),
+                      decoration: const InputDecoration(
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                      ),
+                      onChanged: (_) => setState(() {}),
+                      onSubmitted: (_) => _submit(),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '增加',
+                    onPressed: () => _step(1),
+                    icon: Icon(Icons.add_rounded, color: JC.gold),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                for (final unit in const ['分鐘', '小時', '天', '週']) ...[
+                  if (unit != '分鐘') const SizedBox(width: 8),
+                  Expanded(
+                    child: ChoiceChip(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                      label: Center(child: Text(unit, style: sans(14, c: _unit == unit ? JC.bg : JC.muted))),
+                      selected: _unit == unit,
+                      selectedColor: JC.gold,
+                      backgroundColor: JC.surface2,
+                      side: BorderSide(color: _unit == unit ? JC.gold : JC.line),
+                      showCheckmark: false,
+                      onSelected: (_) => setState(() => _unit = unit),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 22),
+            FilledButton(
+              onPressed: _value == null ? null : _submit,
+              style: FilledButton.styleFrom(
+                backgroundColor: JC.gold,
+                foregroundColor: JC.bg,
+                minimumSize: const Size.fromHeight(48),
+              ),
+              child: const Text('加入提醒'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class FocusSessionScreen extends StatefulWidget {
   final Memo memo;
   final ValueChanged<bool> onRunningChanged;
@@ -4799,19 +4876,59 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
   Future<void> _reset() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('重新計時？'),
-        content: const Text('目前這次的專注時間將不會記錄。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+      builder: (context) => Dialog(
+        backgroundColor: JC.surface,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 32),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide(color: JC.line),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('重新計時？', style: sans(20, w: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Text(
+                  '這次已累積的專注時間將不會記錄。',
+                  style: sans(14, c: JC.muted, h: 1.5),
+                ),
+                const SizedBox(height: 22),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: JC.ivory,
+                          side: BorderSide(color: JC.line),
+                          minimumSize: const Size(0, 46),
+                        ),
+                        child: const Text('取消'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: JC.gold,
+                          foregroundColor: JC.bg,
+                          minimumSize: const Size(0, 46),
+                        ),
+                        child: const Text('重新計時'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('重新計時'),
-          ),
-        ],
+        ),
       ),
     );
     if (confirmed != true || !mounted) return;
