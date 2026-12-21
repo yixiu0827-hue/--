@@ -4485,14 +4485,14 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 children: [
                   Icon(
                     selected ? activeIcon : icon,
-                    size: 27,
+                    size: 24,
                     color: selected ? JC.gold : JC.muted,
                   ),
                   const SizedBox(height: 4),
                   Text(
                     label,
                     style: sans(
-                      13,
+                      11.5,
                       c: selected ? JC.ivory : JC.muted,
                       w: selected ? FontWeight.w700 : FontWeight.w500,
                     ),
@@ -5016,12 +5016,17 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
               ),
             ),
             Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
-                child: Center(
+              child: LayoutBuilder(
+                builder: (context, viewport) => SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
+                  child: Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 460),
+                    constraints: BoxConstraints(
+                      maxWidth: 460,
+                      minHeight: math.max(0.0, viewport.maxHeight - 32),
+                    ),
                     child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Container(
                           padding: const EdgeInsets.all(14),
@@ -5048,7 +5053,9 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 26),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
                         SizedBox(
                           width: 190,
                           height: 190,
@@ -5115,10 +5122,14 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
                             textAlign: TextAlign.center,
                             style: sans(13, c: JC.muted),
                           ),
+                          ],
+                        ),
+                        const SizedBox(height: 1),
                       ],
                     ),
                   ),
                 ),
+              ),
               ),
             ),
             Padding(
