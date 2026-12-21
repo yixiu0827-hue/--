@@ -1,9 +1,12 @@
 import 'dart:math' as math;
+import 'dart:convert';
 
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'boss_persona.dart';
+
+part 'memo_sync_store.dart';
 
 // ==========================================
 // 備忘錄資料模型
@@ -224,7 +227,7 @@ class MemoStore {
 
     return openDatabase(
       path,
-      version: 8,
+      version: 9,
 
       // 啟用外鍵功能
       onConfigure: (db) async {
@@ -240,6 +243,7 @@ class MemoStore {
         await _createFocusSessionsTable(db);
         await _createPersonaTables(db);
         await _createNotificationStateTable(db);
+        await _createSyncTables(db);
       },
 
       // 舊資料庫升級
@@ -302,6 +306,9 @@ class MemoStore {
         }
         if (oldVersion < 8) {
           await _createNotificationStateTable(db);
+        }
+        if (oldVersion < 9) {
+          await _createSyncTables(db);
         }
       },
     );
@@ -441,7 +448,10 @@ class MemoStore {
   Future<int> insertMemo(Memo memo) async {
     final db = await database;
 
-    return db.insert('memos', memo.toMap(includeId: false));
+    return db.insert('memos', {
+      ...memo.toMap(includeId: false),
+      'syncKey': newMemoSyncKey(),
+    });
   }
 
   Future<int> updateMemo(Memo memo) async {
