@@ -18,6 +18,10 @@ import 'memo_store.dart';
 import 'boss_persona.dart';
 import 'auth_service.dart';
 import 'deadline_notification_service.dart';
+import 'quick_task_parser.dart';
+
+part 'quick_chat.dart';
+part 'task_list_options.dart';
 
 // ============================================================
 //  記吧！ JIBA — iOS 風格與深淺主題
@@ -996,7 +1000,7 @@ class _PersonaCheerState extends State<PersonaCheer>
   Widget _outlinedFigure(double height) {
     const directions = 16;
     Widget layer({Color? color}) => Image.asset(
-      'assets/boss.png',
+      'assets/顧北辰完成任務.png',
       height: height,
       fit: BoxFit.fitHeight,
       color: color,
@@ -1044,9 +1048,9 @@ class _PersonaCheerState extends State<PersonaCheer>
   Widget build(BuildContext context) {
     final screen = MediaQuery.sizeOf(context);
     final height = math.min(screen.height * 0.39, 330.0);
-    // 顧北辰的對話框貼在臉的左側，右下角朝向嘴邊；圖片原始尺寸為 771 x 1183。
+    // 顧北辰的對話框貼在臉的左側，右下角朝向嘴邊；圖片原始尺寸為 597 x 1145。
     final besideFace = widget.persona.id == 'gu';
-    final faceInset = height * 771 / 1183 * 0.76;
+    final faceInset = height * 597 / 1145 * 0.66;
 
     return IgnorePointer(
       child: Material(
@@ -1087,7 +1091,7 @@ class _PersonaCheerState extends State<PersonaCheer>
                 Positioned(
                   left: besideFace ? null : 16,
                   right: besideFace ? faceInset : null,
-                  bottom: besideFace ? height * 0.68 : 112,
+                  bottom: besideFace ? height * 0.76 : 112,
                   width: besideFace ? null : math.min(screen.width * 0.42, 180),
                   child: Opacity(
                     opacity: v,
@@ -2120,7 +2124,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
 
   bool reminderEnabled = true;
   String searchText = '';
-  int taskFilter = 0; // 0 全部 / 1 待辦 / 2 已完成
+  int taskFilter = 0; // 0 待辦 / 1 已完成
+  bool showOlderDone = false;
+  TaskListOptions taskOptions = const TaskListOptions();
+  bool _taskSortLoaded = false;
 
   List<Memo> memos = [];
   bool loading = true;
@@ -2442,6 +2449,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   Future<void> _load({bool checkOverdueOnStartup = false}) async {
     try {
       await _loadReminderPreference();
+      await _loadTaskSort();
       await MemoStore.instance.migrateInboxToNotes();
       var list = await MemoStore.instance.fetchMemos();
       var progress = await MemoStore.instance.fetchPersonaProgress();
@@ -2557,6 +2565,38 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _loadTaskSort() async {
+    if (_taskSortLoaded) return;
+    _taskSortLoaded = true;
+    try {
+      final directory = await getApplicationSupportDirectory();
+      final file = File('${directory.path}/task_sort.txt');
+      if (await file.exists()) {
+        final sort = TaskSort.values.asNameMap()[(await file.readAsString())
+            .trim()];
+        taskOptions = taskOptions.copyWith(sort: sort);
+      }
+    } catch (_) {
+      // 讀取偏好失敗時，使用預設的最近截止。
+    }
+  }
+
+  Future<void> _saveTaskSort(TaskSort sort) async {
+    try {
+      final directory = await getApplicationSupportDirectory();
+      await File('${directory.path}/task_sort.txt').writeAsString(sort.name);
+    } catch (error) {
+      debugPrint('儲存命令排序失敗：$error');
+    }
+  }
+
+  void _setTaskOptions(TaskListOptions options) {
+    if (options.sort != taskOptions.sort) {
+      unawaited(_saveTaskSort(options.sort));
+    }
+    setState(() => taskOptions = options);
+  }
+
   Future<void> _seed() async {
     final now = DateTime.now();
     String due(int days) => ymd(now.add(Duration(days: days)));
@@ -2632,7 +2672,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _saveMemo({
+  /// 回傳是否已存進資料庫。[quiet] 為 true 時不顯示成功提示。
+  Future<bool> _saveMemo({
     Memo? old,
     required String title,
     required String content,
@@ -2643,6 +2684,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     required bool pinned,
     required bool sendNotifications,
     required List<int> notificationOffsets,
+    bool quiet = false,
   }) async {
     final memoType = kind == 'task' ? 'task' : 'note';
     const isInbox = 0;
@@ -2700,13 +2742,59 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         await _syncDeadlineNotifications();
         if (!allowed && mounted) {
           toast('任務已儲存。允許「記吧！」通知後，才能在鎖定畫面收到期限提醒。');
-          return;
+          return true;
         }
       }
-      toast(old == null ? '已經替你記下來了。別讓我提醒第二次。' : '修改完成。照這個執行。');
+      if (!quiet) {
+        toast(old == null ? '已經替你記下來了。別讓我提醒第二次。' : '修改完成。照這個執行。');
+      }
+      return true;
     } catch (e) {
       toast('寫入失敗：$e');
+      return false;
     }
+  }
+
+  /// 導覽列中間的「專注」：先選一件待辦，再進入計時畫面。
+  Future<void> _openFocusPicker() async {
+    final todo = tasks.where((m) => m.isCompleted == 0).toList()
+      ..sort(_cmpTask);
+    // 回傳 Memo 代表選了任務；回傳 true 代表要先新增一件。
+    final choice = await showModalBottomSheet<Object>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: JC.sheet,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (_) => FocusPickerSheet(tasks: todo),
+    );
+    if (!mounted) return;
+    if (choice is Memo) await startFocusSession(choice);
+    if (choice == true) _openQuickChat();
+  }
+
+  void _openQuickChat() {
+    unawaited(
+      showQuickChat(
+        context,
+        onAdd: (task, {required priority, required reminders}) => _saveMemo(
+          title: task.title,
+          content: '',
+          category: task.category ?? '生活',
+          priority: priority,
+          due: task.due?.toIso8601String() ?? '',
+          kind: 'task',
+          pinned: false,
+          sendNotifications: reminders.isNotEmpty,
+          notificationOffsets: reminders.isEmpty
+              ? const [60, 1440]
+              : reminders,
+          quiet: true,
+        ),
+      ),
+    );
   }
 
   Future<void> _applyPersonaProgress(PersonaProgress progress) async {
@@ -3090,6 +3178,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       currentIndex = index;
       searchText = '';
       searchController.clear();
+      taskFilter = 0;
+      showOlderDone = false;
     });
   }
 
@@ -3325,9 +3415,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     };
     bool titleError = false;
 
-    String kind = memo != null
-        ? kindOf(memo)
-        : (currentIndex == 2 || currentIndex == 3 ? 'task' : 'note');
+    // 新增時只寫記事，命令改由右下角的對話新增。
+    String kind = memo != null ? kindOf(memo) : 'note';
 
     const kindKeys = ['note', 'task'];
     const kindLabels = ['記事', '命令'];
@@ -3351,119 +3440,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             );
 
             Future<void> pickDate() async {
-              final now = DateTime.now();
-              final initial = DateTime.tryParse(due) ?? now;
-              final picked = await showDatePicker(
-                context: context,
-                initialDate: initial,
-                firstDate: DateTime(now.year - 1),
-                lastDate: DateTime(now.year + 5),
-              );
-              if (picked == null || !context.mounted) return;
-              final initialTime = due.length > 10
-                  ? TimeOfDay.fromDateTime(initial)
-                  : const TimeOfDay(hour: 23, minute: 59);
-              final time = await showModalBottomSheet<TimeOfDay>(
-                context: context,
-                backgroundColor: Colors.transparent,
-                isScrollControlled: false,
-                builder: (pickerContext) {
-                  var selected = DateTime(
-                    picked.year,
-                    picked.month,
-                    picked.day,
-                    initialTime.hour,
-                    initialTime.minute,
-                  );
-                  return SafeArea(
-                    top: false,
-                    child: Container(
-                      height: 330,
-                      decoration: BoxDecoration(
-                        color: JC.sheet,
-                        borderRadius: const BorderRadius.vertical(
-                          top: Radius.circular(24),
-                        ),
-                        border: Border.all(color: JC.line),
-                      ),
-                      child: Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
-                            child: Row(
-                              children: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(pickerContext),
-                                  child: Text(
-                                    '取消',
-                                    style: sans(15, c: JC.muted),
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Text(
-                                    '選擇截止時間',
-                                    textAlign: TextAlign.center,
-                                    style: sans(16, w: FontWeight.w600),
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: () => Navigator.pop(
-                                    pickerContext,
-                                    TimeOfDay.fromDateTime(selected),
-                                  ),
-                                  child: Text(
-                                    '確定',
-                                    style: sans(
-                                      15,
-                                      w: FontWeight.w600,
-                                      c: JC.gold,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Divider(height: 1, color: JC.line),
-                          Expanded(
-                            child: CupertinoTheme(
-                              data: CupertinoThemeData(
-                                brightness: JC.isDark
-                                    ? Brightness.dark
-                                    : Brightness.light,
-                                primaryColor: JC.gold,
-                                textTheme: CupertinoTextThemeData(
-                                  dateTimePickerTextStyle: TextStyle(
-                                    fontFamily: _appFontFamily,
-                                    fontFamilyFallback: _appFontFallback,
-                                    color: JC.ivory,
-                                    fontSize: 22,
-                                  ),
-                                ),
-                              ),
-                              child: CupertinoDatePicker(
-                                mode: CupertinoDatePickerMode.time,
-                                use24hFormat: true,
-                                minuteInterval: 1,
-                                initialDateTime: selected,
-                                onDateTimeChanged: (value) => selected = value,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              );
-              if (time == null) return;
-              final selected = DateTime(
-                picked.year,
-                picked.month,
-                picked.day,
-                time.hour,
-                time.minute,
-              );
-              setS(() => due = selected.toIso8601String());
+              final picked = await pickDueDateTime(context, due);
+              if (picked != null) setS(() => due = picked.toIso8601String());
             }
 
             Future<void> addCustomReminder() async {
@@ -3556,11 +3534,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                     ],
                     const SizedBox(height: 20),
 
-                    Segmented(
-                      options: kindLabels,
-                      index: kindKeys.indexOf(kind),
-                      onChanged: (i) => setS(() => kind = kindKeys[i]),
-                    ),
+                    if (memo != null)
+                      Segmented(
+                        options: kindLabels,
+                        index: kindKeys.indexOf(kind),
+                        onChanged: (i) => setS(() => kind = kindKeys[i]),
+                      ),
 
                     label('標題'),
                     Container(
@@ -3855,7 +3834,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           },
         );
       },
-    ).whenComplete(() {
+    ).whenComplete(() async {
+      // 面板收合動畫期間輸入框還在畫面上，等動畫結束再釋放。
+      await Future<void>.delayed(const Duration(milliseconds: 600));
       titleController.dispose();
       contentController.dispose();
     });
@@ -4018,7 +3999,13 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     );
   }
 
-  Widget emptyState(IconData icon, String title, String caption) {
+  Widget emptyState(
+    IconData icon,
+    String title,
+    String caption, {
+    String actionLabel = '現在就新增',
+    VoidCallback? onAction,
+  }) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 56, horizontal: 20),
       child: Column(
@@ -4043,7 +4030,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 20),
           OutlinedButton(
-            onPressed: () => openEditor(),
+            onPressed:
+                onAction ??
+                (currentIndex == 1 ? () => openEditor() : _openQuickChat),
             style: OutlinedButton.styleFrom(
               foregroundColor: JC.ivory,
               side: BorderSide(color: JC.a(JC.gold, 0.5)),
@@ -4052,7 +4041,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 borderRadius: BorderRadius.circular(30),
               ),
             ),
-            child: Text('現在就新增', style: sans(13.5, w: FontWeight.w600)),
+            child: Text(actionLabel, style: sans(13.5, w: FontWeight.w600)),
           ),
         ],
       ),
@@ -4336,6 +4325,23 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           ],
         ),
       ),
+    );
+  }
+
+  /// 記事頁右下角的「寫記事」，捲動時也按得到。
+  Widget buildWriteNoteButton() {
+    return FilledButton.icon(
+      onPressed: () => openEditor(),
+      style: FilledButton.styleFrom(
+        backgroundColor: JC.gold,
+        foregroundColor: JC.bg,
+        elevation: 4,
+        minimumSize: const Size(0, 48),
+        padding: const EdgeInsets.symmetric(horizontal: 18),
+        shape: const StadiumBorder(),
+      ),
+      icon: const Icon(Icons.edit_rounded, size: 17),
+      label: Text('寫記事', style: sans(14, c: JC.bg, w: FontWeight.w700)),
     );
   }
 
@@ -4769,14 +4775,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     );
   }
 
-  int _cmpTask(Memo a, Memo b) {
-    if (a.isPinned != b.isPinned) return b.isPinned - a.isPinned;
-    final da = a.dueDate.isEmpty ? '9999-99-99' : a.dueDate;
-    final db = b.dueDate.isEmpty ? '9999-99-99' : b.dueDate;
-    final c = da.compareTo(db);
-    if (c != 0) return c;
-    return priorityRank(a.priority).compareTo(priorityRank(b.priority));
-  }
+  int _cmpTask(Memo a, Memo b) => compareTasks(a, b);
 
   Widget buildCalendarPage() {
     const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
@@ -5107,7 +5106,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 Text(todo.isEmpty ? '這天沒有待辦事項' : '所有事項都完成了', style: serif(17)),
                 const SizedBox(height: 6),
                 Text(
-                  todo.isEmpty ? '享受這段空檔，或按下「＋」新增一件事。' : '做得很好，記得留點時間休息。',
+                  todo.isEmpty ? '享受這段空檔，或點右下角的頭貼新增一件事。' : '做得很好，記得留點時間休息。',
                   style: sans(13, c: JC.muted),
                 ),
               ],
@@ -5150,7 +5149,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
 
     final q = searchText.trim().toLowerCase();
 
-    var list = memos.where((m) {
+    final list = memos.where((m) {
       if (kindOf(m) != kind) return false;
       if (q.isEmpty) return true;
       return m.title.toLowerCase().contains(q) ||
@@ -5159,77 +5158,164 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
 
     final allOfKind = memos.where((m) => kindOf(m) == kind).toList();
 
-    String title;
-    String caption;
-    IconData emptyIcon;
-    String emptyTitle;
-    String emptyCaption;
-
-    if (kind == 'note') {
-      title = '記事';
-      caption = '共 ${allOfKind.length} 篇';
-      emptyIcon = Icons.article_outlined;
-      emptyTitle = '這裡空空如也';
-      emptyCaption = '我不養閒人，也不留空白。\n去寫下第一篇。';
-    } else {
-      title = '執行命令';
-      caption =
-          '待辦 ${allOfKind.where((m) => m.isCompleted == 0).length} · 完成 ${allOfKind.where((m) => m.isCompleted == 1).length}';
-      emptyIcon = Icons.gavel_outlined;
-      emptyTitle = '沒有命令';
-      emptyCaption = '一件任務都沒有？\n現在就下一道。';
-    }
-
-    if (kind == 'task') {
-      final todo = list.where((m) => m.isCompleted == 0).toList()
-        ..sort(_cmpTask);
-      final done = list.where((m) => m.isCompleted == 1).toList();
-
-      if (taskFilter == 1) {
-        list = todo;
-      } else if (taskFilter == 2) {
-        list = done;
-      } else {
-        list = [...todo, ...done];
-      }
-    }
+    final title = kind == 'note' ? '記事' : '執行命令';
+    final caption = kind == 'note'
+        ? '共 ${allOfKind.length} 篇'
+        : '待辦 ${allOfKind.where((m) => m.isCompleted == 0).length} · 完成 ${allOfKind.where((m) => m.isCompleted == 1).length}';
 
     final searching = q.isNotEmpty;
+
+    if (kind == 'task') {
+      final todo = list.where((m) => m.isCompleted == 0).toList();
+      final done = list.where((m) => m.isCompleted == 1).toList();
+      return _listPage(
+        title: title,
+        caption: caption,
+        body: taskFilter == 0
+            ? _todoBody(todo, doneMatches: searching ? done.length : 0)
+            : _doneBody(done, todoMatches: searching ? todo.length : 0),
+      );
+    }
 
     Widget body;
     if (list.isEmpty) {
       body = emptyState(
-        searching ? Icons.search_off_rounded : emptyIcon,
-        searching ? '找不到' : emptyTitle,
-        searching ? '你確定是這個關鍵字？換一個。' : emptyCaption,
+        searching ? Icons.search_off_rounded : Icons.article_outlined,
+        searching ? '找不到' : '這裡空空如也',
+        searching ? '你確定是這個關鍵字？換一個。' : '我不養閒人，也不留空白。\n去寫下第一篇。',
       );
-    } else if (kind == 'note') {
-      body = buildNoteGrid(list);
     } else {
-      body = Column(
-        children: List.generate(list.length, (i) => buildTaskTile(list[i], i)),
+      body = buildNoteGrid(list);
+    }
+    return _listPage(title: title, caption: caption, body: body);
+  }
+
+  Widget _taskColumn(List<Memo> list) => Column(
+    children: List.generate(list.length, (i) => buildTaskTile(list[i], i)),
+  );
+
+  /// 搜尋時這一頁沒有、另一頁有，就帶使用者過去。
+  Widget _foundInOtherTab(int tab, int count) {
+    final name = tab == 0 ? '待辦' : '已完成';
+    return emptyState(
+      Icons.search_rounded,
+      '這裡沒有',
+      '「$name」裡有 $count 件符合。',
+      actionLabel: '去「$name」看看',
+      onAction: () => setState(() => taskFilter = tab),
+    );
+  }
+
+  Widget _todoBody(List<Memo> todo, {required int doneMatches}) {
+    final list = todo.where((m) => taskOptions.matches(m)).toList()
+      ..sort((a, b) => compareTasks(a, b, taskOptions.sort));
+    if (list.isNotEmpty) return _taskColumn(list);
+
+    if (todo.isNotEmpty) {
+      return emptyState(
+        Icons.filter_alt_off_outlined,
+        '沒有${taskOptions.due.label}的命令',
+        '其他待辦還在，別忘了。',
+        actionLabel: '顯示全部待辦',
+        onAction: () => _setTaskOptions(taskOptions.toggleDue(taskOptions.due)),
       );
     }
+    if (doneMatches > 0) return _foundInOtherTab(1, doneMatches);
+    if (searchText.trim().isNotEmpty) {
+      return emptyState(Icons.search_off_rounded, '找不到', '你確定是這個關鍵字？換一個。');
+    }
+    return emptyState(Icons.gavel_outlined, '沒有待辦命令', '手上沒有任務？\n現在就下一道。');
+  }
 
+  /// 最近 30 天完成的直接列出，更早的收在下面。搜尋時一起找，不收起。
+  Widget _doneBody(List<Memo> done, {required int todoMatches}) {
+    final searching = searchText.trim().isNotEmpty;
+    if (done.isEmpty) {
+      if (todoMatches > 0) return _foundInOtherTab(0, todoMatches);
+      return searching
+          ? emptyState(Icons.search_off_rounded, '找不到', '你確定是這個關鍵字？換一個。')
+          : emptyState(
+              Icons.task_alt_rounded,
+              '還沒有完成的命令',
+              '先完成一件，我再來驗收。',
+              actionLabel: '看待辦',
+              onAction: () => setState(() => taskFilter = 0),
+            );
+    }
+
+    final sorted = [...done]..sort(compareCompleted);
+    if (searching) return _taskColumn(sorted);
+
+    final now = DateTime.now();
+    final recent = sorted.where((m) => !isOldCompleted(m, now)).toList();
+    final older = sorted.where((m) => isOldCompleted(m, now)).toList();
+    return Column(
+      children: [
+        if (recent.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Text('最近 30 天沒有完成的命令。', style: sans(13.5, c: JC.muted)),
+          )
+        else
+          _taskColumn(recent),
+        if (older.isNotEmpty)
+          TextButton.icon(
+            onPressed: () => setState(() => showOlderDone = !showOlderDone),
+            style: TextButton.styleFrom(
+              foregroundColor: JC.muted,
+              textStyle: sans(13),
+              minimumSize: const Size.fromHeight(48),
+            ),
+            iconAlignment: IconAlignment.end,
+            icon: Icon(
+              showOlderDone
+                  ? Icons.expand_less_rounded
+                  : Icons.expand_more_rounded,
+              size: 18,
+            ),
+            label: Text(
+              showOlderDone ? '收起更早的命令' : '查看更早的命令（${older.length}）',
+            ),
+          ),
+        if (showOlderDone) ...[const SizedBox(height: 6), _taskColumn(older)],
+      ],
+    );
+  }
+
+  Widget _listPage({
+    required String title,
+    required String caption,
+    required Widget body,
+  }) {
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 130),
       children: [
         buildHeader(title: title, caption: caption),
         const SizedBox(height: 18),
         buildSearch(),
-        if (kind == 'task') ...[
+        if (currentIndex == 2) ...[
           const SizedBox(height: 14),
           Row(
             children: [
-              pill('全部', taskFilter == 0, () => setState(() => taskFilter = 0)),
-              const SizedBox(width: 8),
-              pill('待辦', taskFilter == 1, () => setState(() => taskFilter = 1)),
-              const SizedBox(width: 8),
-              pill(
-                '已完成',
-                taskFilter == 2,
-                () => setState(() => taskFilter = 2),
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final (i, label) in const ['待辦', '已完成'].indexed)
+                      pill(
+                        label,
+                        taskFilter == i,
+                        () => setState(() => taskFilter = i),
+                      ),
+                  ],
+                ),
               ),
+              if (taskFilter == 0)
+                TaskOptionsMenu(
+                  options: taskOptions,
+                  onChanged: _setTaskOptions,
+                ),
             ],
           ),
         ],
@@ -5547,23 +5633,36 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             alignment: Alignment.topCenter,
             child: Pressable(
               scale: 0.92,
-              onTap: () => openEditor(),
-              child: Container(
-                width: 60,
-                height: 60,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: JC.gold,
-                  border: Border.all(color: JC.bg, width: 4),
-                  boxShadow: [
-                    BoxShadow(
-                      color: JC.a(JC.crimson, 0.45),
-                      blurRadius: 18,
-                      offset: const Offset(0, 6),
+              onTap: _openFocusPicker,
+              child: Semantics(
+                button: true,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 54,
+                      height: 54,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: JC.gold,
+                        border: Border.all(color: JC.bg, width: 4),
+                        boxShadow: [
+                          BoxShadow(
+                            color: JC.a(JC.gold, 0.22),
+                            blurRadius: 12,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                      child: Icon(Icons.timer_rounded, color: JC.bg, size: 26),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      '專注',
+                      style: sans(11.5, c: JC.gold, w: FontWeight.w700),
                     ),
                   ],
                 ),
-                child: Icon(Icons.add_rounded, color: JC.bg, size: 30),
               ),
             ),
           ),
@@ -5647,8 +5746,136 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         ),
       ),
       bottomNavigationBar: buildNav(),
+      floatingActionButton: loading || loadError != null || currentIndex == 4
+          ? null
+          : currentIndex == 1
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                buildWriteNoteButton(),
+                const SizedBox(width: 10),
+                QuickChatButton(onTap: _openQuickChat),
+              ],
+            )
+          : QuickChatButton(onTap: _openQuickChat),
     );
   }
+}
+
+/// 先選日期再選時間；中途取消時回傳 null。手動面板和對話視窗共用。
+Future<DateTime?> pickDueDateTime(BuildContext context, String due) async {
+  final now = DateTime.now();
+  final initial = DateTime.tryParse(due) ?? now;
+  final picked = await showDatePicker(
+    context: context,
+    initialDate: initial,
+    firstDate: DateTime(now.year - 1),
+    lastDate: DateTime(now.year + 5),
+  );
+  if (picked == null || !context.mounted) return null;
+  final initialTime = due.length > 10
+      ? TimeOfDay.fromDateTime(initial)
+      : const TimeOfDay(hour: 23, minute: 59);
+  final time = await showModalBottomSheet<TimeOfDay>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: false,
+    builder: (pickerContext) {
+      var selected = DateTime(
+        picked.year,
+        picked.month,
+        picked.day,
+        initialTime.hour,
+        initialTime.minute,
+      );
+      return SafeArea(
+        top: false,
+        child: Container(
+          height: 330,
+          decoration: BoxDecoration(
+            color: JC.sheet,
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(24),
+            ),
+            border: Border.all(color: JC.line),
+          ),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
+                child: Row(
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(pickerContext),
+                      child: Text(
+                        '取消',
+                        style: sans(15, c: JC.muted),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        '選擇截止時間',
+                        textAlign: TextAlign.center,
+                        style: sans(16, w: FontWeight.w600),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(
+                        pickerContext,
+                        TimeOfDay.fromDateTime(selected),
+                      ),
+                      child: Text(
+                        '確定',
+                        style: sans(
+                          15,
+                          w: FontWeight.w600,
+                          c: JC.gold,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: JC.line),
+              Expanded(
+                child: CupertinoTheme(
+                  data: CupertinoThemeData(
+                    brightness: JC.isDark
+                        ? Brightness.dark
+                        : Brightness.light,
+                    primaryColor: JC.gold,
+                    textTheme: CupertinoTextThemeData(
+                      dateTimePickerTextStyle: TextStyle(
+                        fontFamily: _appFontFamily,
+                        fontFamilyFallback: _appFontFallback,
+                        color: JC.ivory,
+                        fontSize: 22,
+                      ),
+                    ),
+                  ),
+                  child: CupertinoDatePicker(
+                    mode: CupertinoDatePickerMode.time,
+                    use24hFormat: true,
+                    minuteInterval: 1,
+                    initialDateTime: selected,
+                    onDateTimeChanged: (value) => selected = value,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+  if (time == null) return null;
+  return DateTime(
+    picked.year,
+    picked.month,
+    picked.day,
+    time.hour,
+    time.minute,
+  );
 }
 
 class _CustomReminderSheet extends StatefulWidget {
@@ -5789,6 +6016,141 @@ class _CustomReminderSheetState extends State<_CustomReminderSheet> {
   }
 }
 
+/// 選擇要專注的待辦；沒有待辦時引導使用者先新增一件。
+class FocusPickerSheet extends StatelessWidget {
+  final List<Memo> tasks;
+  const FocusPickerSheet({super.key, required this.tasks});
+
+  Widget _tile(BuildContext context, Memo task) {
+    final due = dueInfoOf(task);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Pressable(
+        scale: 0.98,
+        onTap: () => Navigator.pop(context, task),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 13, 12, 13),
+          decoration: cardBox(),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      task.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: sans(15.5, w: FontWeight.w600, h: 1.35),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      due == null
+                          ? task.category
+                          : '${task.category} · ${due.text}',
+                      style: sans(12.5, c: due?.color ?? JC.muted),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Icon(Icons.play_circle_outline_rounded, color: JC.gold, size: 28),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.7,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 18, 22, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      tasks.isEmpty ? '現在沒有待辦' : '要專注哪一件？',
+                      style: serif(22),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '關閉',
+                    onPressed: () => Navigator.pop(context),
+                    icon: Icon(Icons.close_rounded, color: JC.muted),
+                  ),
+                ],
+              ),
+              Text(
+                tasks.isEmpty ? '先新增一件想完成的事，再開始專注。' : '選好後就能設定時間，開始計時。',
+                style: sans(13.5, c: JC.muted),
+              ),
+              const SizedBox(height: 18),
+              if (tasks.isEmpty)
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: JC.gold,
+                    foregroundColor: JC.bg,
+                    minimumSize: const Size.fromHeight(50),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  child: Text(
+                    '跟$bossName說一件事',
+                    style: sans(15, c: JC.bg, w: FontWeight.w700),
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [for (final task in tasks) _tile(context, task)],
+                  ),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+const focusMinuteOptions = [5, 15, 25, 45];
+
+/// 距離截止還有幾分鐘（不足一分鐘算一分鐘）。沒有期限或已過期時為 null。
+int? minutesUntilDue(String dueDate, DateTime now) {
+  final parsed = DateTime.tryParse(dueDate);
+  if (parsed == null) return null;
+  // 只有日期的舊資料，期限到當天結束。
+  final due = dueDate.length <= 10
+      ? DateTime(parsed.year, parsed.month, parsed.day + 1)
+      : parsed;
+  final seconds = due.difference(now).inSeconds;
+  return seconds <= 0 ? null : (seconds + 59) ~/ 60;
+}
+
+/// 預設 25 分鐘；快截止時改選來得及做完的最長時間，最短 5 分鐘。
+int suggestedFocusMinutes(int? minutesLeft) {
+  if (minutesLeft == null || minutesLeft >= 25) return 25;
+  return focusMinuteOptions.lastWhere(
+    (minutes) => minutes <= minutesLeft,
+    orElse: () => focusMinuteOptions.first,
+  );
+}
+
 class FocusSessionScreen extends StatefulWidget {
   final Memo memo;
   final ValueChanged<bool> onRunningChanged;
@@ -5815,10 +6177,61 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
   bool _running = false;
   bool _started = false;
   bool _finished = false;
+  bool _minutesPicked = false;
+  Timer? _dueTimer;
+
+  int? get _minutesLeft => minutesUntilDue(widget.memo.dueDate, DateTime.now());
+
+  void _suggestMinutes() {
+    if (_minutesPicked) return;
+    _minutes = suggestedFocusMinutes(_minutesLeft);
+    _remaining = _minutes * 60;
+  }
+
+  /// 一小時內截止時，用目前角色的語氣提示剩餘時間。
+  Widget _dueHint() {
+    final left = _minutesLeft;
+    if (left == null || left >= 60) return const SizedBox.shrink();
+    final over = _minutes > left;
+    final text = over
+        ? '距離截止只剩 $left 分鐘，專注 $_minutes 分鐘會超過期限。'
+        : activePersona.isDuo
+        ? '距離截止還有 $left 分鐘，我們一起專注 $_minutes 分鐘吧。'
+        : activePersona.id == 'bai'
+        ? '距離截止還有 $left 分鐘，先專注 $_minutes 分鐘就好，我陪你。'
+        : '距離截止還有 $left 分鐘。先專注 $_minutes 分鐘，把它收尾。';
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            over ? Icons.error_outline_rounded : Icons.schedule_rounded,
+            size: 18,
+            color: over ? JC.copper : JC.gold,
+          ),
+          const SizedBox(width: 7),
+          Flexible(
+            child: Text(
+              text,
+              style: sans(13.5, h: 1.4, c: over ? JC.copper : JC.ivory),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   void initState() {
     super.initState();
+    // 從通知按「開始專注 25 分鐘」進來時，照按鈕寫的時間計時。
+    if (!widget.autoStart) _suggestMinutes();
+    // 停在這個畫面時，剩餘時間和建議也要跟著更新。
+    _dueTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!_started) setState(_suggestMinutes);
+    });
     if (widget.autoStart) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _start();
@@ -5949,6 +6362,7 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
       _started = false;
       _deadline = null;
       _remaining = _minutes * 60;
+      _suggestMinutes();
     });
   }
 
@@ -5980,6 +6394,7 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _dueTimer?.cancel();
     widget.onRunningChanged(false);
     super.dispose();
   }
@@ -6103,12 +6518,13 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
                             alignment: WrapAlignment.center,
                             spacing: 8,
                             runSpacing: 8,
-                            children: [5, 15, 25, 45]
+                            children: focusMinuteOptions
                                 .map(
                                   (minute) => ChoiceChip(
                                     label: Text('$minute 分鐘'),
                                     selected: _minutes == minute,
                                     onSelected: (_) => setState(() {
+                                      _minutesPicked = true;
                                       _minutes = minute;
                                       _remaining = minute * 60;
                                     }),
@@ -6123,6 +6539,7 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
                                 )
                                 .toList(),
                           ),
+                          _dueHint(),
                         ] else
                           Text(
                             '專注滿 1 分鐘可記錄並獲得 5 金幣。',
