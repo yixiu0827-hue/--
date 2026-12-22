@@ -40,6 +40,9 @@ flutter:
     - family: NotoSansTC
       fonts:
         - asset: assets/fonts/NotoSansTC.ttf
+    - family: JibaSerif
+      fonts:
+        - asset: assets/fonts/JibaSerif.ttf
 
   assets:
     - assets/boss.png
@@ -53,4 +56,6 @@ flutter:
     - assets/吳凱雯徐浩軒.mp4
     - assets/美少女戰士.jpg
     - assets/陳心瑀林奕秀.mp4
+    - assets/google_g.png
     - assets/fonts/OFL.txt
+    - assets/fonts/OFL-JibaSerif.txt

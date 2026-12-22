@@ -510,6 +510,270 @@ class RoundCheck extends StatelessWidget {
   }
 }
 
+/// 數值改變時，每一位數字像里程表一樣滾動。
+class RollingNumber extends StatelessWidget {
+  static const duration = Duration(milliseconds: 900);
+
+  final int value;
+  final TextStyle style;
+
+  const RollingNumber(this.value, {super.key, required this.style});
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: '$value',
+      excludeSemantics: true,
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: value.toDouble()),
+        duration: prefersReducedMotion ? Duration.zero : duration,
+        curve: Curves.easeInOutCubic,
+        builder: (_, shown, __) {
+          // 停下來時用一般文字，和原本的排版完全相同。
+          if (shown == value) return Text('$value', style: style);
+          final places = math.max(1, shown.floor().toString().length);
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var place = places - 1; place >= 0; place--)
+                _digit(shown, place),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _digit(double shown, int place) {
+    final unit = math.pow(10, place).toInt();
+    final whole = shown.floor();
+    final current = whole ~/ unit % 10;
+    // 個位數持續滾動，較高位只在進位時一起轉過去。
+    final carrying = whole % unit == unit - 1;
+    final turn = carrying ? shown - whole : 0.0;
+    return ClipRect(
+      child: Stack(
+        children: [
+          FractionalTranslation(
+            translation: Offset(0, -turn),
+            child: Text('$current', style: style),
+          ),
+          Positioned.fill(
+            child: FractionalTranslation(
+              translation: Offset(0, 1 - turn),
+              child: Text('${(current + 1) % 10}', style: style),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 金幣增加時輕輕彈一下的圖示。
+class CoinIcon extends StatefulWidget {
+  final int coins;
+  final double size;
+
+  const CoinIcon({super.key, required this.coins, required this.size});
+
+  @override
+  State<CoinIcon> createState() => _CoinIconState();
+}
+
+class _CoinIconState extends State<CoinIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 620),
+  );
+  late final Animation<double> _scale = TweenSequence<double>([
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 1.0,
+        end: 1.32,
+      ).chain(CurveTween(curve: Curves.easeOut)),
+      weight: 30,
+    ),
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 1.32,
+        end: 0.92,
+      ).chain(CurveTween(curve: Curves.easeInOut)),
+      weight: 35,
+    ),
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 0.92,
+        end: 1.0,
+      ).chain(CurveTween(curve: Curves.easeOut)),
+      weight: 35,
+    ),
+  ]).animate(_controller);
+
+  @override
+  void didUpdateWidget(CoinIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.coins > oldWidget.coins && !prefersReducedMotion) {
+      _controller.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ScaleTransition(
+      scale: _scale,
+      child: Icon(
+        Icons.monetization_on_rounded,
+        color: JC.gold,
+        size: widget.size,
+      ),
+    );
+  }
+}
+
+/// 專注計時的圓環：平滑減少，專注時外圈有緩慢的柔光。
+class FocusRing extends StatefulWidget {
+  /// 每一格畫面讀取一次目前的剩餘比例。
+  final double Function() progress;
+  final bool running;
+  final bool started;
+
+  const FocusRing({
+    super.key,
+    required this.progress,
+    required this.running,
+    required this.started,
+  });
+
+  @override
+  State<FocusRing> createState() => _FocusRingState();
+}
+
+class _FocusRingState extends State<FocusRing>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _breath = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 4800),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _syncBreath();
+  }
+
+  @override
+  void didUpdateWidget(FocusRing oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncBreath();
+  }
+
+  void _syncBreath() {
+    final animate = widget.running && !prefersReducedMotion;
+    if (animate && !_breath.isAnimating) {
+      _breath.repeat();
+    } else if (!animate && _breath.isAnimating) {
+      _breath.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _breath.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: widget.running ? 1.0 : (widget.started ? 0.5 : 0.0)),
+        duration: prefersReducedMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 700),
+        builder: (_, glow, __) => AnimatedBuilder(
+          animation: _breath,
+          builder: (_, __) {
+            final breath = 0.5 - 0.5 * math.cos(_breath.value * 2 * math.pi);
+            return CustomPaint(
+              painter: _FocusRingPainter(
+                progress: widget.progress().clamp(0.0, 1.0),
+                glow: glow * (0.35 + 0.65 * breath),
+                color: JC.gold,
+                trackColor: JC.line,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _FocusRingPainter extends CustomPainter {
+  final double progress;
+  final double glow;
+  final Color color;
+  final Color trackColor;
+
+  const _FocusRingPainter({
+    required this.progress,
+    required this.glow,
+    required this.color,
+    required this.trackColor,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide / 2;
+    if (glow > 0) {
+      final outer = radius + 14 + 12 * glow;
+      canvas.drawCircle(
+        center,
+        outer,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              JC.a(color, 0),
+              JC.a(color, 0.34 * glow),
+              JC.a(color, 0),
+            ],
+            stops: [(radius - 16) / outer, radius / outer, 1],
+          ).createShader(Rect.fromCircle(center: center, radius: outer)),
+      );
+    }
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawCircle(center, radius, stroke..color = trackColor);
+    if (progress > 0) {
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: radius),
+        -math.pi / 2,
+        progress * 2 * math.pi,
+        false,
+        stroke..color = color,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_FocusRingPainter old) =>
+      old.progress != progress ||
+      old.glow != glow ||
+      old.color != color ||
+      old.trackColor != trackColor;
+}
+
 // ============================================================
 //  COMPLETION FEEDBACK（完成任務的彩紛與人物）
 // ============================================================
@@ -1095,7 +1359,187 @@ class JibaApp extends StatelessWidget {
 }
 
 // ============================================================
-//  SPLASH — 顧北辰登場
+//  GOLD FRAME — 開場與登入頁共用的金框版面
+// ============================================================
+
+/// 開場與登入頁固定使用深色底，不隨淺色模式改變。
+const Color _gateBg = Color(0xFF101114);
+const Color _gateGold = Color(0xFFD5AE73);
+const Color _gateIvory = Color(0xFFF4EBDD);
+
+/// 只收錄「記吧！」與角色名稱用字的明體，新增角色名稱時需重新製作。
+TextStyle _gateSerif(double size, {FontWeight w = FontWeight.w700}) {
+  return TextStyle(
+    fontFamily: 'JibaSerif',
+    fontFamilyFallback: const [_appFontFamily],
+    fontSize: size,
+    fontWeight: w,
+    fontVariations: [FontVariation('wght', w.value.toDouble())],
+    color: Colors.white,
+    height: 1.35,
+  );
+}
+
+/// 四角內凹的外框路徑，[inset] 為距離邊緣的距離。
+Path _goldFramePath(Size size, double inset) {
+  const notch = Radius.circular(16);
+  final l = inset, t = inset;
+  final r = size.width - inset, b = size.height - inset;
+  return Path()
+    ..moveTo(l + 16, t)
+    ..lineTo(r - 16, t)
+    ..arcToPoint(Offset(r, t + 16), radius: notch, clockwise: false)
+    ..lineTo(r, b - 16)
+    ..arcToPoint(Offset(r - 16, b), radius: notch, clockwise: false)
+    ..lineTo(l + 16, b)
+    ..arcToPoint(Offset(l, b - 16), radius: notch, clockwise: false)
+    ..lineTo(l, t + 16)
+    ..arcToPoint(Offset(l + 16, t), radius: notch, clockwise: false)
+    ..close();
+}
+
+class _GoldFrameClipper extends CustomClipper<Path> {
+  const _GoldFrameClipper();
+
+  @override
+  Path getClip(Size size) => _goldFramePath(size, 7);
+
+  @override
+  bool shouldReclip(_GoldFrameClipper oldClipper) => false;
+}
+
+class _GoldFramePainter extends CustomPainter {
+  const _GoldFramePainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..isAntiAlias = true
+      ..shader = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0xFFF3DDAE), Color(0xFFB98A50), Color(0xFFEBCB92)],
+      ).createShader(Offset.zero & size);
+    canvas.drawPath(_goldFramePath(size, 1), paint..strokeWidth = 1.6);
+    canvas.drawPath(_goldFramePath(size, 7), paint..strokeWidth = 0.8);
+  }
+
+  @override
+  bool shouldRepaint(_GoldFramePainter oldDelegate) => false;
+}
+
+/// 從中央往左右展開。
+class _CenterOpenClipper extends CustomClipper<Rect> {
+  final double progress;
+  const _CenterOpenClipper(this.progress);
+
+  @override
+  Rect getClip(Size size) => Rect.fromCenter(
+    center: size.center(Offset.zero),
+    width: size.width * progress,
+    height: size.height,
+  );
+
+  @override
+  bool shouldReclip(_CenterOpenClipper oldClipper) =>
+      oldClipper.progress != progress;
+}
+
+class _GoldFrame extends StatelessWidget {
+  final Size size;
+  final Widget child;
+  const _GoldFrame({required this.size, required this.child});
+
+  /// 開場與登入頁使用同一個算法，換頁時金框會停在原位。
+  static Size sizeFor(BoxConstraints constraints) {
+    const ratio = 342 / 500;
+    const topBar = 48.0;
+    const bottomArea = 212.0;
+    final maxWidth = math.min(constraints.maxWidth - 48, 432.0);
+    final maxHeight = math.max(
+      constraints.maxHeight - topBar - bottomArea,
+      180.0,
+    );
+    final height = math.min(maxWidth / ratio, maxHeight);
+    return Size(height * ratio, height);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox.fromSize(
+      size: size,
+      child: CustomPaint(
+        foregroundPainter: const _GoldFramePainter(),
+        child: ClipPath(clipper: const _GoldFrameClipper(), child: child),
+      ),
+    );
+  }
+}
+
+class _GateBackground extends StatelessWidget {
+  const _GateBackground();
+
+  @override
+  Widget build(BuildContext context) {
+    return const DecoratedBox(
+      decoration: BoxDecoration(
+        color: _gateBg,
+        gradient: RadialGradient(
+          center: Alignment(0, -0.32),
+          radius: 1.1,
+          colors: [Color(0xFF262019), _gateBg],
+          stops: [0, 0.75],
+        ),
+      ),
+    );
+  }
+}
+
+/// 金色「記吧！」字標。
+class _JibaWordmark extends StatelessWidget {
+  final double size;
+  const _JibaWordmark({required this.size});
+
+  @override
+  Widget build(BuildContext context) {
+    final style = _gateSerif(size, w: FontWeight.w800);
+    return ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (rect) => const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFFF6E3B8), _gateGold, Color(0xFFA97B42)],
+        stops: [0.08, 0.52, 0.95],
+      ).createShader(rect),
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: '記',
+              style: TextStyle(letterSpacing: size * 0.06),
+            ),
+            TextSpan(
+              text: '吧',
+              style: TextStyle(letterSpacing: size * -0.16),
+            ),
+            TextSpan(
+              text: '！',
+              style: TextStyle(letterSpacing: size * -0.3),
+            ),
+          ],
+        ),
+        maxLines: 1,
+        softWrap: false,
+        textScaler: TextScaler.noScaling,
+        style: style,
+      ),
+    );
+  }
+}
+
+// ============================================================
+//  SPLASH — 角色登場
 // ============================================================
 
 class SplashScreen extends StatefulWidget {
@@ -1108,57 +1552,43 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
+    with TickerProviderStateMixin {
+  static const Duration _introDuration = Duration(milliseconds: 900);
+
+  /// 字標登場。
+  late final AnimationController _intro;
+
+  /// 影片備妥後，字標淡出、金框展開、文字浮現。
+  late final AnimationController _reveal;
+
+  /// 與影片等長的進度線。
+  late final AnimationController _progress;
+
   VideoPlayerController? _videoController;
   Timer? _openingTimeout;
-  late final Animation<double> _portraitFade;
-  late final Animation<Offset> _portraitSlide;
-  late final Animation<double> _portraitScale;
-  late final Animation<double> _copyFade;
-  late final Animation<Offset> _copySlide;
   bool _entered = false;
 
   @override
   void initState() {
     super.initState();
     updateSystemUiStyle(true);
+    _intro = AnimationController(vsync: this, duration: _introDuration);
+    _reveal = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    );
+    _progress = AnimationController(vsync: this);
     _openingTimeout = Timer(const Duration(seconds: 12), _enter);
     unawaited(_initializeOpeningVideo());
+  }
 
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2200),
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 先載入登入頁的人物圖，換頁時不會閃一下空白。
+    unawaited(
+      precacheImage(AssetImage(bossAsset), context, onError: (_, _) {}),
     );
-    _portraitFade = CurvedAnimation(
-      parent: _controller,
-      curve: const Interval(0.04, 0.62, curve: Curves.easeOut),
-    );
-    _portraitSlide =
-        Tween<Offset>(begin: const Offset(0, 0.08), end: Offset.zero).animate(
-          CurvedAnimation(
-            parent: _controller,
-            curve: const Interval(0.04, 0.78, curve: Curves.easeOutCubic),
-          ),
-        );
-    _portraitScale = Tween<double>(begin: 1.08, end: 1).animate(
-      CurvedAnimation(
-        parent: _controller,
-        curve: const Interval(0, 0.82, curve: Curves.easeOutCubic),
-      ),
-    );
-    _copyFade = CurvedAnimation(
-      parent: _controller,
-      curve: const Interval(0.42, 0.86, curve: Curves.easeOut),
-    );
-    _copySlide = Tween<Offset>(begin: const Offset(0, 0.18), end: Offset.zero)
-        .animate(
-          CurvedAnimation(
-            parent: _controller,
-            curve: const Interval(0.42, 0.9, curve: Curves.easeOutCubic),
-          ),
-        );
-    _controller.forward();
   }
 
   void _onOpeningVideoUpdate() {
@@ -1166,6 +1596,7 @@ class _SplashScreenState extends State<SplashScreen>
   }
 
   Future<void> _initializeOpeningVideo() async {
+    final introDone = _intro.forward().orCancel.catchError((_) {});
     VideoPlayerController? player;
     try {
       final persona = activePersona;
@@ -1178,14 +1609,15 @@ class _SplashScreenState extends State<SplashScreen>
         data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
         flush: true,
       );
+      if (!mounted || _entered) return;
       player = VideoPlayerController.file(videoFile);
       _videoController = player;
       await player.initialize();
       await player.setLooping(false);
       await player.setVolume(0.9);
+      if (mounted && !_entered) await introDone;
       if (!mounted || _entered) {
-        await player.dispose();
-        _videoController = null;
+        // 已離開開場時，由 dispose 統一釋放播放器。
         return;
       }
       _openingTimeout?.cancel();
@@ -1195,17 +1627,28 @@ class _SplashScreenState extends State<SplashScreen>
       );
       player.addListener(_onOpeningVideoUpdate);
       await player.play();
+      if (!mounted || _entered) return;
+      _progress.duration = player.value.duration;
+      unawaited(_progress.forward().orCancel.catchError((_) {}));
       setState(() {});
+      unawaited(_reveal.forward().orCancel.catchError((_) {}));
     } catch (error) {
       debugPrint('開場影片載入失敗：$error');
+      if (!mounted || _entered) return;
       _openingTimeout?.cancel();
-      if (mounted && !_entered) {
-        _openingTimeout = Timer(const Duration(seconds: 3), _enter);
-      }
       if (player != null) {
-        await player.dispose();
         if (identical(_videoController, player)) _videoController = null;
+        unawaited(player.dispose());
       }
+      // 影片無法播放時，改用人物圖完成開場。
+      await introDone;
+      if (!mounted || _entered) return;
+      const fallback = Duration(seconds: 3);
+      _openingTimeout = Timer(fallback, _enter);
+      _progress.duration = fallback;
+      unawaited(_progress.forward().orCancel.catchError((_) {}));
+      setState(() {});
+      unawaited(_reveal.forward().orCancel.catchError((_) {}));
     }
   }
 
@@ -1223,150 +1666,214 @@ class _SplashScreenState extends State<SplashScreen>
   void dispose() {
     _openingTimeout?.cancel();
     final video = _videoController;
-    if (video != null) unawaited(video.dispose());
-    _controller.dispose();
+    if (video != null) {
+      video.removeListener(_onOpeningVideoUpdate);
+      unawaited(video.dispose());
+    }
+    _intro.dispose();
+    _reveal.dispose();
+    _progress.dispose();
     super.dispose();
   }
 
-  Widget _openingVideoBackground() {
+  Widget _openingPicture() {
     final video = _videoController;
     if (video == null || !video.value.isInitialized) {
-      return const ColoredBox(color: Color(0xFF101114));
+      return Image.asset(
+        bossAsset,
+        fit: BoxFit.cover,
+        alignment: Alignment.topCenter,
+        filterQuality: FilterQuality.medium,
+      );
     }
     final size = video.value.size;
-    return ClipRect(
-      child: SizedBox.expand(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: size.width,
-            height: size.height,
-            child: VideoPlayer(video),
+    return FittedBox(
+      fit: BoxFit.cover,
+      alignment: Alignment.topCenter,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(
+        width: size.width,
+        height: size.height,
+        child: VideoPlayer(video),
+      ),
+    );
+  }
+
+  Widget _copy() {
+    final name = bossName;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          activePersona.isDuo
+              ? '雙人搭檔'
+              : activePersona.id == 'bai'
+              ? '溫柔陪伴'
+              : '北辰集團・執行長',
+          style: sans(13, c: _gateGold, ls: 1.3),
+        ),
+        Text(
+          name,
+          style: _gateSerif(name.length > 3 ? 34 : 40)
+              .copyWith(letterSpacing: 3),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          activePersona.isDuo
+              ? '「一起把今天的安排整理好。」'
+              : activePersona.id == 'bai'
+              ? '「慢慢來，我會陪你一起完成。」'
+              : '「從現在起，進度由我盯著。」',
+          textAlign: TextAlign.center,
+          style: sans(
+            16,
+            c: JC.a(Colors.white, 0.92),
+            w: FontWeight.w500,
+            h: 1.5,
           ),
         ),
-      ),
+        const SizedBox(height: 14),
+        SizedBox(
+          width: 120,
+          child: AnimatedBuilder(
+            animation: _progress,
+            builder: (context, _) => LinearProgressIndicator(
+              value: _progress.value,
+              minHeight: 2,
+              color: _gateGold,
+              backgroundColor: Colors.white24,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _logo() {
+    final fade = CurvedAnimation(
+      parent: _intro,
+      curve: const Interval(0, 0.6, curve: Curves.easeOut),
+    );
+    final line = CurvedAnimation(
+      parent: _intro,
+      curve: const Interval(0.1, 0.9, curve: Curves.easeOutCubic),
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FadeTransition(
+          opacity: fade,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.1),
+              end: Offset.zero,
+            ).animate(fade),
+            child: const _JibaWordmark(size: 64),
+          ),
+        ),
+        const SizedBox(height: 10),
+        ScaleTransition(
+          scale: line,
+          child: Container(
+            width: 170,
+            height: 1.5,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [JC.a(_gateGold, 0), _gateGold, JC.a(_gateGold, 0)],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final splashGold = appTheme.isDark ? JC.gold : const Color(0xFFD5AE73);
+    final logoFade = Tween<double>(
+      begin: 1,
+      end: 0,
+    ).animate(CurvedAnimation(parent: _reveal, curve: const Interval(0, 0.42)));
+    final open = CurvedAnimation(
+      parent: _reveal,
+      curve: const Interval(0, 0.75, curve: Curves.easeOutCubic),
+    );
+    final copy = CurvedAnimation(
+      parent: _reveal,
+      curve: const Interval(0.42, 1, curve: Curves.easeOutCubic),
+    );
     return Scaffold(
-      backgroundColor: const Color(0xFF101114),
-      body: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              FadeTransition(
-                opacity: _portraitFade,
-                child: SlideTransition(
-                  position: _portraitSlide,
-                  child: ScaleTransition(
-                    scale: _portraitScale,
-                    child: _openingVideoBackground(),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(
-                  bottom: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(22, 8, 14, 0),
-                    child: Row(
-                      children: [
-                        const Spacer(),
-                        TextButton(
+      backgroundColor: _gateBg,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          const _GateBackground(),
+          SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) => Column(
+                children: [
+                  SizedBox(
+                    height: 48,
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 20),
+                        child: OutlinedButton(
                           onPressed: _enter,
-                          child: Text(
-                            '跳過',
-                            style: sans(12, c: JC.a(Colors.white, 0.86)),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(60, 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            backgroundColor: Colors.black26,
+                            side: const BorderSide(color: Colors.white24),
+                            shape: const StadiumBorder(),
+                          ),
+                          child: Text('跳過', style: sans(13, c: Colors.white)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  AnimatedBuilder(
+                    animation: open,
+                    builder: (context, child) => ClipRect(
+                      clipper: _CenterOpenClipper(open.value),
+                      child: child,
+                    ),
+                    child: _GoldFrame(
+                      size: _GoldFrame.sizeFor(constraints),
+                      child: _openingPicture(),
+                    ),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.topCenter,
+                        child: FadeTransition(
+                          opacity: copy,
+                          child: SlideTransition(
+                            position: Tween<Offset>(
+                              begin: const Offset(0, 0.1),
+                              end: Offset.zero,
+                            ).animate(copy),
+                            child: _copy(),
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: 18,
-                right: 18,
-                bottom: MediaQuery.of(context).padding.bottom + 16,
-                child: FadeTransition(
-                  opacity: _copyFade,
-                  child: SlideTransition(
-                    position: _copySlide,
-                    child: Container(
-                      padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-                      decoration: BoxDecoration(
-                        color: const Color(0xEA101114),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: JC.a(splashGold, 0.42)),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withAlpha(100),
-                            blurRadius: 28,
-                            offset: const Offset(0, 12),
-                          ),
-                        ],
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.workspace_premium_rounded,
-                                size: 16,
-                                color: splashGold,
-                              ),
-                              const SizedBox(width: 7),
-                              Text(
-                                activePersona.isDuo
-                                    ? '雙人搭檔'
-                                    : activePersona.id == 'bai'
-                                    ? '溫柔陪伴'
-                                    : '北辰集團・執行長',
-                                style: sans(11, c: splashGold, ls: 1.2),
-                              ),
-                              const Spacer(),
-                            ],
-                          ),
-                          const SizedBox(height: 5),
-                          Text(
-                            bossName,
-                            style: serif(29, c: Colors.white, ls: 3),
-                          ),
-                          const SizedBox(height: 7),
-                          Text(
-                            activePersona.isDuo
-                                ? '「一起把今天的安排整理好。」'
-                                : activePersona.id == 'bai'
-                                ? '「慢慢來，我會陪你一起完成。」'
-                                : '「從現在起，進度由我盯著。」',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: sans(
-                              15,
-                              c: JC.a(Colors.white, 0.9),
-                              w: FontWeight.w500,
-                              h: 1.5,
-                            ),
-                          ),
-                        ],
                       ),
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
-          );
-        },
+            ),
+          ),
+          IgnorePointer(
+            child: FadeTransition(
+              opacity: logoFade,
+              child: Center(child: _logo()),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1386,8 +1893,16 @@ class AccountGateScreen extends StatefulWidget {
 class _AccountGateScreenState extends State<AccountGateScreen> {
   bool _busy = false;
 
+  @override
+  void initState() {
+    super.initState();
+    // 這一頁固定是深色底，狀態列圖示要用淺色才看得見。
+    updateSystemUiStyle(true);
+  }
+
   void _enterApp() {
     if (!mounted) return;
+    updateSystemUiStyle(appTheme.isDark);
     Navigator.of(context).pushReplacement(fadeRoute(const JibaHome()));
   }
 
@@ -1421,113 +1936,146 @@ class _AccountGateScreenState extends State<AccountGateScreen> {
     }
   }
 
+  Widget _framedPortrait(Size size) {
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.topCenter,
+      children: [
+        _GoldFrame(
+          size: size,
+          child: Image.asset(
+            bossAsset,
+            fit: BoxFit.cover,
+            alignment: Alignment.topCenter,
+            filterQuality: FilterQuality.medium,
+          ),
+        ),
+        // 字標壓在金框下緣，後方加深讓字更清楚。
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: -62,
+          height: 124,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                radius: 0.5,
+                colors: [JC.a(_gateBg, 0.95), JC.a(_gateBg, 0)],
+                stops: const [0.3, 1],
+                transform: const _FlatRadialTransform(),
+              ),
+            ),
+          ),
+        ),
+        const Positioned(bottom: -40, child: _JibaWordmark(size: 62)),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final user = AuthService.instance.currentUser;
     final hasAccount = user != null && !user.isAnonymous;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+    );
+    const ink = Color(0xFF1C1C1E);
+    const paper = Color(0xFFFBF7EF);
 
     return Scaffold(
-      backgroundColor: JC.bg,
+      backgroundColor: _gateBg,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          Image.asset(
-            bossAsset,
-            fit: BoxFit.cover,
-            alignment: Alignment.topCenter,
-          ),
+          const _GateBackground(),
           SafeArea(
             child: LayoutBuilder(
               builder: (context, constraints) => SingleChildScrollView(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(minHeight: constraints.maxHeight),
-                  child: Align(
-                    alignment: Alignment.bottomCenter,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 480),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text(
-                              hasAccount ? '歡迎回來' : '歡迎使用記吧！',
-                              textAlign: TextAlign.center,
-                              style:
-                                  serif(
-                                    28,
-                                    c: Colors.white,
-                                    w: FontWeight.w700,
-                                  ).copyWith(
-                                    shadows: const [
-                                      Shadow(
-                                        color: Colors.black87,
-                                        blurRadius: 10,
-                                        offset: Offset(0, 2),
-                                      ),
-                                    ],
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 48),
+                        child: _framedPortrait(_GoldFrame.sizeFor(constraints)),
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 480),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 44, 24, 16),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (hasAccount)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: Text(
+                                    '歡迎回來',
+                                    textAlign: TextAlign.center,
+                                    style: sans(
+                                      15,
+                                      w: FontWeight.w500,
+                                      c: JC.a(_gateIvory, 0.85),
+                                      ls: 1.8,
+                                    ),
                                   ),
-                            ),
-                            const SizedBox(height: 20),
-                            SizedBox(
-                              height: 54,
-                              child: FilledButton.icon(
-                                onPressed: _busy ? null : _continueWithGoogle,
-                                icon: const Icon(
-                                  Icons.g_mobiledata_rounded,
-                                  size: 28,
                                 ),
+                              FilledButton.icon(
+                                onPressed: _busy ? null : _continueWithGoogle,
+                                icon: _busy
+                                    ? const SizedBox.square(
+                                        dimension: 20,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2.4,
+                                          color: Color(0xFF9A633F),
+                                        ),
+                                      )
+                                    : Image.asset(
+                                        'assets/google_g.png',
+                                        width: 20,
+                                        height: 20,
+                                        filterQuality: FilterQuality.medium,
+                                      ),
                                 label: Text(
                                   hasAccount
                                       ? '繼續使用 Google 帳號'
                                       : '使用 Google 註冊／登入',
-                                  style: sans(15, w: FontWeight.w700, c: JC.bg),
+                                  style: sans(15, w: FontWeight.w700, c: ink),
                                 ),
                                 style: FilledButton.styleFrom(
-                                  backgroundColor: JC.gold,
-                                  foregroundColor: JC.bg,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
+                                  minimumSize: const Size.fromHeight(54),
+                                  backgroundColor: paper,
+                                  disabledBackgroundColor: JC.a(paper, 0.7),
+                                  foregroundColor: ink,
+                                  shape: shape,
                                 ),
                               ),
-                            ),
-                            const SizedBox(height: 10),
-                            SizedBox(
-                              height: 54,
-                              child: OutlinedButton(
+                              const SizedBox(height: 12),
+                              OutlinedButton(
                                 onPressed: _busy ? null : _continueAsGuest,
                                 style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  backgroundColor: Colors.black26,
-                                  side: const BorderSide(color: Colors.white54),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
+                                  minimumSize: const Size.fromHeight(54),
+                                  foregroundColor: _gateIvory,
+                                  backgroundColor: JC.a(_gateBg, 0.35),
+                                  side: BorderSide(color: JC.a(_gateGold, 0.5)),
+                                  shape: shape,
                                 ),
                                 child: Text(
                                   hasAccount ? '改用訪客模式' : '以訪客身分繼續',
                                   style: sans(
                                     15,
                                     w: FontWeight.w600,
-                                    c: Colors.white,
+                                    c: JC.a(_gateIvory, _busy ? 0.5 : 1),
                                   ),
                                 ),
                               ),
-                            ),
-                            if (_busy) ...[
-                              const SizedBox(height: 12),
-                              Center(
-                                child: CircularProgressIndicator(
-                                  color: JC.gold,
-                                ),
-                              ),
                             ],
-                          ],
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
               ),
@@ -1536,6 +2084,20 @@ class _AccountGateScreenState extends State<AccountGateScreen> {
         ],
       ),
     );
+  }
+}
+
+/// 把圓形漸層壓成與容器同比例的橢圓。
+class _FlatRadialTransform extends GradientTransform {
+  const _FlatRadialTransform();
+
+  @override
+  Matrix4 transform(Rect bounds, {TextDirection? textDirection}) {
+    final c = bounds.center;
+    return Matrix4.identity()
+      ..translateByDouble(c.dx, c.dy, 0, 1)
+      ..scaleByDouble(bounds.width / bounds.height, 1, 1, 1)
+      ..translateByDouble(-c.dx, -c.dy, 0, 1);
   }
 }
 
@@ -3357,14 +3919,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      Icons.monetization_on_rounded,
-                      color: JC.gold,
-                      size: 19,
-                    ),
+                    CoinIcon(coins: personaProgress.coins, size: 19),
                     const SizedBox(width: 5),
-                    Text(
-                      '${personaProgress.coins}',
+                    RollingNumber(
+                      personaProgress.coins,
                       style: sans(14, c: JC.gold),
                     ),
                   ],
@@ -4012,11 +4570,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                   color: JC.a(JC.gold, 0.12),
                   shape: BoxShape.circle,
                 ),
-                child: Icon(
-                  Icons.monetization_on_rounded,
-                  color: JC.gold,
-                  size: 21,
-                ),
+                child: CoinIcon(coins: personaProgress.coins, size: 21),
               ),
               const SizedBox(width: 11),
               Expanded(
@@ -4035,8 +4589,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Text(
-                    '${personaProgress.coins}',
+                  RollingNumber(
+                    personaProgress.coins,
                     style: serif(22, c: JC.gold, w: FontWeight.w700),
                   ),
                   Text('COINS', style: sans(9, c: JC.muted, ls: 1.2)),
@@ -4047,13 +4601,23 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           const SizedBox(height: 13),
           ClipRRect(
             borderRadius: BorderRadius.circular(20),
-            child: LinearProgressIndicator(
-              value: target == null
-                  ? 1
-                  : (personaProgress.coins / target.cost).clamp(0.0, 1.0),
-              minHeight: 7,
-              backgroundColor: JC.line,
-              valueColor: AlwaysStoppedAnimation<Color>(JC.gold),
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(
+                begin: 0,
+                end: target == null
+                    ? 1
+                    : (personaProgress.coins / target.cost).clamp(0.0, 1.0),
+              ),
+              duration: prefersReducedMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 900),
+              curve: Curves.easeOutCubic,
+              builder: (_, value, __) => LinearProgressIndicator(
+                value: value,
+                minHeight: 7,
+                backgroundColor: JC.line,
+                valueColor: AlwaysStoppedAnimation<Color>(JC.gold),
+              ),
             ),
           ),
           Align(
@@ -5269,6 +5833,16 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
         .clamp(0, _minutes * 60);
   }
 
+  /// 圓環用的剩餘比例，以毫秒計算才不會每秒跳一格。
+  double get _progress {
+    final deadline = _deadline;
+    final total = _minutes * 60 * 1000;
+    if (!_running || deadline == null || prefersReducedMotion) {
+      return _remaining * 1000 / total;
+    }
+    return deadline.difference(DateTime.now()).inMilliseconds / total;
+  }
+
   void _start() {
     setState(() {
       _running = true;
@@ -5418,7 +5992,6 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final progress = _remaining / (_minutes * 60);
     return Scaffold(
       backgroundColor: JC.bg,
       body: SafeArea(
@@ -5499,12 +6072,10 @@ class _FocusSessionScreenState extends State<FocusSessionScreen> {
                             alignment: Alignment.center,
                             children: [
                               SizedBox.expand(
-                                child: CircularProgressIndicator(
-                                  value: progress.clamp(0.0, 1.0),
-                                  strokeWidth: 5,
-                                  strokeCap: StrokeCap.round,
-                                  backgroundColor: JC.line,
-                                  color: JC.gold,
+                                child: FocusRing(
+                                  progress: () => _progress,
+                                  running: _running,
+                                  started: _started,
                                 ),
                               ),
                               Column(

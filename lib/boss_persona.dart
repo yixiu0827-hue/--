@@ -48,7 +48,7 @@ const pearlPersona = BossPersona(
   id: 'pearl',
   name: '真珠美人魚',
   portrait: 'assets/真珠美人魚.jpg',
-  portraitAspectRatio: 410 / 720,
+  portraitAspectRatio: 1323 / 2304,
   avatar: 'assets/真珠美人魚.jpg',
   video: 'assets/吳凱雯徐浩軒.mp4',
   introduction: '吳凱雯與徐浩軒搭檔，陪你一起完成今天的安排。',
