@@ -474,7 +474,9 @@ class _RevealState extends State<Reveal> {
 /// 圓形勾選
 class RoundCheck extends StatelessWidget {
   final bool checked;
-  final VoidCallback onTap;
+
+  /// 傳回圓圈中心在畫面上的位置，讓彩紛從這裡撒出。
+  final ValueChanged<Offset> onTap;
 
   const RoundCheck({super.key, required this.checked, required this.onTap});
 
@@ -482,7 +484,7 @@ class RoundCheck extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: onTap,
+      onTap: () => onTap(centerOnScreen(context)),
       child: Padding(
         padding: const EdgeInsets.all(8),
         child: AnimatedContainer(
@@ -502,6 +504,367 @@ class RoundCheck extends StatelessWidget {
             duration: const Duration(milliseconds: 180),
             child: Icon(Icons.check_rounded, size: 16, color: JC.ivory),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+//  COMPLETION FEEDBACK（完成任務的彩紛與人物）
+// ============================================================
+
+/// 元件中心在畫面上的位置。
+Offset centerOnScreen(BuildContext context) {
+  final box = context.findRenderObject()! as RenderBox;
+  return box.localToGlobal(box.size.center(Offset.zero));
+}
+
+/// [done] 是否為今天到期的最後一件（今天到期的都完成了）。
+/// [tasks] 必須已包含這次勾選後的狀態。
+bool isLastDueToday(Memo done, Iterable<Memo> tasks, {DateTime? now}) {
+  final today = ymd(now ?? DateTime.now());
+  if (dueDayOf(done.dueDate) != today) return false;
+  return tasks
+      .where((m) => dueDayOf(m.dueDate) == today)
+      .every((m) => m.isCompleted == 1);
+}
+
+/// 系統開啟「減少動態效果」時不播放動畫。
+bool get prefersReducedMotion {
+  final features =
+      WidgetsBinding.instance.platformDispatcher.accessibilityFeatures;
+  return features.disableAnimations || features.reduceMotion;
+}
+
+/// 從勾選圓圈撒出的彩紛，播完後呼叫 [onDone]。
+class ConfettiBurst extends StatefulWidget {
+  final Offset origin;
+  final bool big;
+  final VoidCallback onDone;
+
+  const ConfettiBurst({
+    super.key,
+    required this.origin,
+    required this.big,
+    required this.onDone,
+  });
+
+  @override
+  State<ConfettiBurst> createState() => _ConfettiBurstState();
+}
+
+class _ConfettiBurstState extends State<ConfettiBurst>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final List<_ConfettiPiece> _pieces;
+
+  @override
+  void initState() {
+    super.initState();
+    final random = math.Random();
+    final colors = [JC.gold, JC.crimson, JC.ivory, JC.jade, JC.copper];
+    _pieces = List.generate(widget.big ? 70 : 26, (i) {
+      final angle = -math.pi / 2 + (random.nextDouble() - 0.35) * 2.4;
+      final speed = (widget.big ? 260 : 170) * (0.5 + random.nextDouble());
+      return _ConfettiPiece(
+        velocity: Offset(
+          math.cos(angle) * speed + (widget.big ? 60 : 30),
+          math.sin(angle) * speed,
+        ),
+        rotation: random.nextDouble() * math.pi * 2,
+        spin: (random.nextDouble() - 0.5) * 14,
+        size: 4 + random.nextDouble() * 5,
+        color: colors[i % colors.length],
+      );
+    });
+    _controller =
+        AnimationController(
+            vsync: this,
+            duration: Duration(milliseconds: widget.big ? 1500 : 1100),
+          )
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed) widget.onDone();
+          })
+          ..forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.infinite,
+          painter: _ConfettiPainter(_controller, _pieces, widget.origin),
+        ),
+      ),
+    );
+  }
+}
+
+class _ConfettiPiece {
+  final Offset velocity;
+  final double rotation;
+  final double spin;
+  final double size;
+  final Color color;
+
+  const _ConfettiPiece({
+    required this.velocity,
+    required this.rotation,
+    required this.spin,
+    required this.size,
+    required this.color,
+  });
+}
+
+class _ConfettiPainter extends CustomPainter {
+  static const double _gravity = 430;
+  static const double _drag = 1.2;
+
+  final AnimationController controller;
+  final List<_ConfettiPiece> pieces;
+  final Offset origin;
+
+  _ConfettiPainter(this.controller, this.pieces, this.origin)
+    : super(repaint: controller);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final total = controller.duration!.inMilliseconds / 1000;
+    final t = controller.value * total;
+    final fade = ((total - t) * 3).clamp(0.0, 1.0);
+    final glide = (1 - math.exp(-_drag * t)) / _drag;
+    final paint = Paint();
+
+    for (final piece in pieces) {
+      canvas.save();
+      canvas.translate(
+        origin.dx + piece.velocity.dx * glide,
+        origin.dy + piece.velocity.dy * t + _gravity * t * t / 2,
+      );
+      canvas.rotate(piece.rotation + piece.spin * t);
+      canvas.drawRect(
+        Rect.fromCenter(
+          center: Offset.zero,
+          width: piece.size,
+          // 厚度隨時間變化，看起來像紙片在翻轉。
+          height: piece.size * 0.6 * math.cos(t * 9).abs() + 1,
+        ),
+        paint..color = JC.a(piece.color, fade),
+      );
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ConfettiPainter oldDelegate) => false;
+}
+
+/// 人物從右下角出場，約三秒後自動離開。
+class PersonaCheer extends StatefulWidget {
+  final BossPersona persona;
+  final String message;
+  final String reward;
+  final VoidCallback onDone;
+
+  const PersonaCheer({
+    super.key,
+    required this.persona,
+    required this.message,
+    required this.reward,
+    required this.onDone,
+  });
+
+  @override
+  State<PersonaCheer> createState() => _PersonaCheerState();
+}
+
+class _PersonaCheerState extends State<PersonaCheer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _enter;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller =
+        AnimationController(
+            vsync: this,
+            duration: const Duration(milliseconds: 3000),
+          )
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed) widget.onDone();
+          })
+          ..forward();
+    _enter = TweenSequence<double>([
+      TweenSequenceItem(
+        tween: Tween(
+          begin: 0.0,
+          end: 1.0,
+        ).chain(CurveTween(curve: Curves.easeOutCubic)),
+        weight: 13,
+      ),
+      TweenSequenceItem(tween: ConstantTween(1.0), weight: 76),
+      TweenSequenceItem(
+        tween: Tween(
+          begin: 1.0,
+          end: 0.0,
+        ).chain(CurveTween(curve: Curves.easeInCubic)),
+        weight: 11,
+      ),
+    ]).animate(_controller);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// 在去背圖後方疊上往外偏移的單色剪影，形成描邊，讓深色西裝不會融入背景。
+  Widget _outlinedFigure(double height) {
+    const directions = 16;
+    Widget layer({Color? color}) => Image.asset(
+      'assets/boss.png',
+      height: height,
+      fit: BoxFit.fitHeight,
+      color: color,
+      colorBlendMode: color == null ? null : BlendMode.srcIn,
+      excludeFromSemantics: color != null,
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        for (var i = 0; i < directions; i++)
+          Transform.translate(
+            offset: Offset.fromDirection(i * 2 * math.pi / directions, 1.6),
+            child: layer(color: JC.gold),
+          ),
+        layer(),
+      ],
+    );
+  }
+
+  /// 顧北辰有去背圖；其他角色是矩形圖片，改用圓角圖卡。
+  Widget _figure(double height) {
+    if (widget.persona.id == 'gu') {
+      return Transform.translate(
+        // 稍微往下移，讓底部的描邊落在畫面外。
+        offset: const Offset(0, 2),
+        child: RepaintBoundary(child: _outlinedFigure(height)),
+      );
+    }
+    final cardHeight = height * 0.72;
+    return Container(
+      margin: const EdgeInsets.only(right: 16, bottom: 104),
+      height: cardHeight,
+      width: cardHeight * widget.persona.portraitAspectRatio,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(borderRadius: BorderRadius.circular(22)),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: JC.gold, width: 1.5),
+      ),
+      child: bossPicture(asset: widget.persona.portrait),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final height = math.min(screen.height * 0.39, 330.0);
+    // 顧北辰的對話框貼在臉的左側，右下角朝向嘴邊；圖片原始尺寸為 771 x 1183。
+    final besideFace = widget.persona.id == 'gu';
+    final faceInset = height * 771 / 1183 * 0.76;
+
+    return IgnorePointer(
+      child: Material(
+        type: MaterialType.transparency,
+        child: AnimatedBuilder(
+          animation: _enter,
+          builder: (context, _) {
+            final v = _enter.value;
+            return Stack(
+              children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: height * 1.1,
+                  child: Opacity(
+                    opacity: v,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [JC.a(JC.bg, 0), JC.a(JC.bg, 0.94)],
+                          stops: const [0, 0.75],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: FractionalTranslation(
+                    translation: Offset(1 - v, 0),
+                    child: _figure(height),
+                  ),
+                ),
+                Positioned(
+                  left: besideFace ? null : 16,
+                  right: besideFace ? faceInset : null,
+                  bottom: besideFace ? height * 0.68 : 112,
+                  width: besideFace ? null : math.min(screen.width * 0.42, 180),
+                  child: Opacity(
+                    opacity: v,
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Container(
+                        constraints: BoxConstraints(
+                          maxWidth: besideFace
+                              ? math.min(screen.width - faceInset - 8, 170)
+                              : double.infinity,
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: JC.sheet,
+                          borderRadius: const BorderRadius.only(
+                            topLeft: Radius.circular(18),
+                            topRight: Radius.circular(18),
+                            bottomLeft: Radius.circular(18),
+                            bottomRight: Radius.circular(4),
+                          ),
+                          border: Border.all(color: JC.a(JC.gold, 0.6)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(widget.message, style: sans(13, h: 1.4)),
+                            const SizedBox(height: 2),
+                            Text(widget.reward, style: sans(12, c: JC.gold)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -1211,6 +1574,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   final math.Random _random = math.Random();
   late final AudioPlayer _taskVoicePlayer;
   bool _startupOverdueVoiceChecked = false;
+  final Set<OverlayEntry> _confettiEntries = {};
+  OverlayEntry? _cheerEntry;
 
   // ---------- 語錄 ----------
 
@@ -1473,6 +1838,11 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _notificationSubscription?.cancel();
     searchController.dispose();
+    _hideCheer();
+    for (final entry in _confettiEntries) {
+      entry.remove();
+    }
+    _confettiEntries.clear();
     unawaited(_taskVoicePlayer.dispose());
     super.dispose();
   }
@@ -1797,7 +2167,52 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> toggleDone(Memo m) async {
+  void _showConfetti(Offset origin, {required bool big}) {
+    if (prefersReducedMotion) return;
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (_) => ConfettiBurst(
+        origin: origin,
+        big: big,
+        onDone: () {
+          if (_confettiEntries.remove(entry)) entry.remove();
+        },
+      ),
+    );
+    _confettiEntries.add(entry);
+    Overlay.of(context).insert(entry);
+  }
+
+  void _hideCheer() {
+    _cheerEntry?.remove();
+    _cheerEntry = null;
+  }
+
+  void _showCheer({required bool lastToday, required String reward}) {
+    _hideCheer();
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    final persona = activePersona;
+    final String message;
+    if (persona.isDuo) {
+      message = lastToday ? '今天的安排都完成了，一起休息一下吧。' : '完成了，我們一起做到了。';
+    } else if (persona.id == 'bai') {
+      message = lastToday ? '今天辛苦了，完成的事都值得好好休息。' : '完成了，你做得很好。';
+    } else {
+      message = lastToday ? '今天的待辦都完成了，留點時間休息吧。' : '已完成。做得不錯。';
+    }
+    final entry = OverlayEntry(
+      builder: (_) => PersonaCheer(
+        persona: persona,
+        message: message,
+        reward: reward,
+        onDone: _hideCheer,
+      ),
+    );
+    _cheerEntry = entry;
+    Overlay.of(context).insert(entry);
+  }
+
+  Future<void> toggleDone(Memo m, Offset origin) async {
     final id = m.id;
     if (id == null) return;
 
@@ -1814,6 +2229,15 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         clearCompletedAt: !done,
       );
     });
+    // 勾選當下立刻回饋：平常輕震加彩紛，高優先或今天最後一件時人物才出場。
+    final completesTask = done && kindOf(m) == 'task';
+    final lastToday = completesTask && isLastDueToday(m, tasks);
+    final cheer = completesTask && (lastToday || m.priority == '高');
+    _hideCheer();
+    if (completesTask) {
+      unawaited(HapticFeedback.lightImpact());
+      _showConfetti(origin, big: cheer);
+    }
     if (done && kindOf(m) == 'task') {
       unawaited(
         DeadlineNotificationService.instance.cancelTask(m).catchError((
@@ -1835,6 +2259,15 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         } else {
           completionMessage = '任務完成。這項任務的金幣已領取過。';
         }
+        // 人物的對話框會顯示金幣，取代底部提示。
+        final stillDone = memos.any((x) => x.id == id && x.isCompleted == 1);
+        if (mounted && cheer && stillDone && !prefersReducedMotion) {
+          _showCheer(
+            lastToday: lastToday,
+            reward: gained > 0 ? '獲得 $gained 金幣' : '金幣已領取過',
+          );
+          completionMessage = null;
+        }
       } else {
         await MemoStore.instance.updateCompletionStatus(id, done);
         toast(done ? '已完成。做得不錯。' : '已恢復待辦狀態，重新安排吧。');
@@ -1842,9 +2275,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       await _refreshPersonaProgress();
       await _syncDeadlineNotifications();
       if (mounted) {
-        if (done && kindOf(m) == 'task') {
-          toast(completionMessage ?? '任務狀態已更新。');
-        }
+        if (completionMessage != null) toast(completionMessage);
       }
     } catch (e) {
       toast('寫入失敗：$e');
@@ -3173,7 +3604,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         ),
         child: Row(
           children: [
-            RoundCheck(checked: done, onTap: () => toggleDone(m)),
+            RoundCheck(
+              checked: done,
+              onTap: (origin) => toggleDone(m, origin),
+            ),
             const SizedBox(width: 4),
             Expanded(
               child: Column(
@@ -4032,17 +4466,19 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       onPressed: () => openEditor(memo: memo),
       child: Row(
         children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => toggleDone(memo),
-            child: Padding(
-              padding: const EdgeInsets.only(right: 12, top: 4, bottom: 4),
-              child: Icon(
-                memo.isCompleted == 1
-                    ? Icons.check_circle_rounded
-                    : Icons.radio_button_unchecked_rounded,
-                color: memo.isCompleted == 1 ? JC.jade : JC.gold,
-                size: 22,
+          Builder(
+            builder: (checkContext) => GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => toggleDone(memo, centerOnScreen(checkContext)),
+              child: Padding(
+                padding: const EdgeInsets.only(right: 12, top: 4, bottom: 4),
+                child: Icon(
+                  memo.isCompleted == 1
+                      ? Icons.check_circle_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                  color: memo.isCompleted == 1 ? JC.jade : JC.gold,
+                  size: 22,
+                ),
               ),
             ),
           ),
