@@ -202,6 +202,14 @@ class Subtask {
   }
 }
 
+/// 一次專注的紀錄，供週報統計。
+class FocusRecord {
+  final DateTime completedAt;
+  final int seconds;
+
+  const FocusRecord(this.completedAt, this.seconds);
+}
+
 // ==========================================
 // 資料庫管理
 // ==========================================
@@ -777,6 +785,19 @@ class MemoStore {
         [now],
       );
     });
+  }
+
+  Future<List<FocusRecord>> fetchFocusRecords() async {
+    final db = await database;
+    final rows = await db.query(
+      'focus_sessions',
+      columns: ['completedAt', 'durationSeconds'],
+    );
+    return [
+      for (final row in rows)
+        if (DateTime.tryParse(row['completedAt'] as String) case final time?)
+          FocusRecord(time, row['durationSeconds'] as int),
+    ];
   }
 
   Future<List<Map<String, dynamic>>> fetchAffectionLogs({

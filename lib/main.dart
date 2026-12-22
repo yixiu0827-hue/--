@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:audioplayers/audioplayers.dart';
@@ -22,6 +23,7 @@ import 'quick_task_parser.dart';
 
 part 'quick_chat.dart';
 part 'task_list_options.dart';
+part 'weekly_report.dart';
 
 // ============================================================
 //  記吧！ JIBA — iOS 風格與深淺主題
@@ -1365,6 +1367,110 @@ class JibaApp extends StatelessWidget {
 }
 
 // ============================================================
+//  PERSONA — 角色職稱與商店圖片
+// ============================================================
+
+/// 雙人角色的姓名與職稱，每人一列，姓名與職稱各自對齊。
+class PersonaMemberTitles extends StatelessWidget {
+  final List<PersonaMember> members;
+  final Color nameColor;
+  final Color titleColor;
+  const PersonaMemberTitles(
+    this.members, {
+    super.key,
+    required this.nameColor,
+    required this.titleColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final member in members)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(member.name, style: sans(12.5, c: nameColor)),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    member.title,
+                    style: sans(12.5, c: titleColor, w: FontWeight.w500),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// 商店裡的角色圖片；尚未解鎖時轉為灰階、壓暗並加上鎖頭。
+class PersonaShopPortrait extends StatelessWidget {
+  final BossPersona persona;
+  final bool locked;
+  const PersonaShopPortrait({
+    super.key,
+    required this.persona,
+    required this.locked,
+  });
+
+  static const _grayscale = ColorFilter.matrix(<double>[
+    0.2126, 0.7152, 0.0722, 0, 0, //
+    0.2126, 0.7152, 0.0722, 0, 0, //
+    0.2126, 0.7152, 0.0722, 0, 0, //
+    0, 0, 0, 1, 0, //
+  ]);
+
+  @override
+  Widget build(BuildContext context) {
+    final picture = Image.asset(
+      persona.portrait,
+      width: 88,
+      height: 124,
+      fit: BoxFit.cover,
+      alignment: Alignment.topCenter,
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: !locked
+          ? picture
+          : Stack(
+              // 鎖頭放在下半部，避免遮住人物的臉。
+              alignment: const Alignment(0, 0.72),
+              children: [
+                ColorFiltered(colorFilter: _grayscale, child: picture),
+                const Positioned.fill(
+                  child: ColoredBox(color: Color(0x66000000)),
+                ),
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: const Color(0xB3101114),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: _gateGold, width: 1.2),
+                  ),
+                  child: const Icon(
+                    Icons.lock_rounded,
+                    size: 20,
+                    color: _gateGold,
+                    semanticLabel: '尚未解鎖',
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+// ============================================================
 //  GOLD FRAME — 開場與登入頁共用的金框版面
 // ============================================================
 
@@ -1710,14 +1816,17 @@ class _SplashScreenState extends State<SplashScreen>
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          activePersona.isDuo
-              ? '雙人搭檔'
-              : activePersona.id == 'bai'
-              ? '溫柔陪伴'
-              : '北辰集團・執行長',
-          style: sans(13, c: _gateGold, ls: 1.3),
-        ),
+        if (activePersona.members.isEmpty)
+          Text(
+            activePersona.id == 'bai' ? '溫柔陪伴' : '北辰集團・執行長',
+            style: sans(13, c: _gateGold, ls: 1.3),
+          )
+        else
+          PersonaMemberTitles(
+            activePersona.members,
+            nameColor: Colors.white,
+            titleColor: _gateGold,
+          ),
         Text(
           name,
           style: _gateSerif(name.length > 3 ? 34 : 40)
@@ -2139,6 +2248,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   DateTime visibleMonth = DateTime(DateTime.now().year, DateTime.now().month);
 
   bool reminderEnabled = true;
+  final _chatButtonVisible = ValueNotifier(true);
   String searchText = '';
   int taskFilter = 0; // 0 待辦 / 1 已完成
   bool showOlderDone = false;
@@ -2146,6 +2256,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   bool _taskSortLoaded = false;
 
   List<Memo> memos = [];
+  List<FocusRecord> focusRecords = [];
   bool loading = true;
   String? loadError;
   bool _seeded = false;
@@ -2423,6 +2534,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _notificationSubscription?.cancel();
     searchController.dispose();
+    _chatButtonVisible.dispose();
     _hideCheer();
     for (final entry in _confettiEntries) {
       entry.remove();
@@ -2506,10 +2618,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         await _seed();
         list = await MemoStore.instance.fetchMemos();
       }
+      final focus = await MemoStore.instance.fetchFocusRecords();
 
       if (!mounted) return;
       setState(() {
         memos = list;
+        focusRecords = focus;
         personaProgress = progress;
         activePersona = personaById(progress.selected);
         loading = false;
@@ -2791,10 +2905,33 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     if (choice == true) _openQuickChat();
   }
 
+  /// 往下看清單時收起右下角的頭貼，往上捲就再出現，才不會擋到命令。
+  bool _onPageScroll(Notification notification) {
+    if (notification is UserScrollNotification) {
+      final metrics = notification.metrics;
+      if (metrics.axis != Axis.vertical || metrics.maxScrollExtent <= 0) {
+        return false;
+      }
+      if (notification.direction == ScrollDirection.reverse) {
+        _chatButtonVisible.value = false;
+      } else if (notification.direction == ScrollDirection.forward) {
+        _chatButtonVisible.value = true;
+      }
+    } else if (notification is ScrollMetricsNotification) {
+      // 清單變短、不能再捲動時，不能讓頭貼一直藏著。
+      final metrics = notification.metrics;
+      if (metrics.axis == Axis.vertical && metrics.maxScrollExtent <= 0) {
+        _chatButtonVisible.value = true;
+      }
+    }
+    return false;
+  }
+
   void _openQuickChat() {
     unawaited(
       showQuickChat(
         context,
+        remindersEnabled: () => reminderEnabled,
         onAdd: (task, {required priority, required reminders}) => _saveMemo(
           title: task.title,
           content: '',
@@ -3070,6 +3207,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     if (elapsed == null || elapsed.inSeconds < 60 || memo.id == null) return;
     try {
       await MemoStore.instance.recordFocusSession(memo.id!, elapsed.inSeconds);
+      final focus = await MemoStore.instance.fetchFocusRecords();
+      if (mounted) setState(() => focusRecords = focus);
       await _refreshPersonaProgress();
       toast('專注了 ${elapsed.inMinutes} 分鐘，獲得 5 金幣。');
     } catch (e) {
@@ -3190,6 +3329,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
   // ============================================================
 
   void changePage(int index) {
+    _chatButtonVisible.value = true;
     setState(() {
       currentIndex = index;
       searchText = '';
@@ -4717,14 +4857,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Image.asset(
-                              persona.portrait,
-                              width: 88,
-                              height: 124,
-                              fit: BoxFit.cover,
-                              alignment: Alignment.topCenter,
+                          PersonaShopPortrait(
+                            persona: persona,
+                            locked: !personaProgress.owned.contains(
+                              persona.id,
                             ),
                           ),
                           const SizedBox(width: 14),
@@ -4732,7 +4868,18 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(persona.name, style: serif(19)),
+                                Text(
+                                  persona.name,
+                                  style: serif(
+                                    19,
+                                    c:
+                                        personaProgress.owned.contains(
+                                          persona.id,
+                                        )
+                                        ? null
+                                        : JC.muted,
+                                  ),
+                                ),
                                 const SizedBox(height: 4),
                                 Text(
                                   persona.introduction,
@@ -4745,34 +4892,42 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                                   FilledButton(
                                     onPressed:
                                         busy ||
-                                            (!personaProgress.owned.contains(
-                                                  persona.id,
-                                                ) &&
+                                            (!personaProgress.owned
+                                                    .contains(persona.id) &&
                                                 personaProgress.coins <
                                                     persona.cost)
                                         ? null
                                         : () async {
-                                            setSheetState(() => busy = true);
+                                            setSheetState(
+                                              () => busy = true,
+                                            );
                                             try {
                                               if (personaProgress.owned
                                                   .contains(persona.id)) {
-                                                final progress = await MemoStore
-                                                    .instance
-                                                    .selectPersona(persona.id);
+                                                final progress =
+                                                    await MemoStore.instance
+                                                        .selectPersona(
+                                                          persona.id,
+                                                        );
                                                 if (progress != null) {
                                                   await _applyPersonaProgress(
                                                     progress,
                                                   );
-                                                  if (sheetContext.mounted) {
-                                                    Navigator.pop(sheetContext);
+                                                  if (sheetContext
+                                                      .mounted) {
+                                                    Navigator.pop(
+                                                      sheetContext,
+                                                    );
                                                     replaySplash();
                                                   }
                                                   return;
                                                 }
                                               } else {
-                                                final progress = await MemoStore
-                                                    .instance
-                                                    .unlockPersona(persona);
+                                                final progress =
+                                                    await MemoStore.instance
+                                                        .unlockPersona(
+                                                          persona,
+                                                        );
                                                 if (progress != null) {
                                                   await _applyPersonaProgress(
                                                     progress,
@@ -4793,7 +4948,9 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                                             }
                                           },
                                     child: Text(
-                                      personaProgress.owned.contains(persona.id)
+                                      personaProgress.owned.contains(
+                                            persona.id,
+                                          )
                                           ? '切換角色'
                                           : '解鎖 · ${persona.cost} 金幣',
                                     ),
@@ -5131,6 +5288,8 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
         buildHeader(eyebrow: dateLabel, title: greetingTitle),
         const SizedBox(height: 14),
         Reveal(child: buildCoachNudge(shown.isEmpty ? null : shown.first)),
+        const SizedBox(height: 12),
+        WeeklyReportEntry(memos: memos, focus: focusRecords),
         sectionHeader('待辦事項', action: '全部', onAction: () => changePage(2)),
         if (shown.isEmpty)
           Container(
@@ -5781,7 +5940,10 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
             switchInCurve: Curves.easeOut,
             child: KeyedSubtree(
               key: ValueKey<int>(currentIndex),
-              child: buildBody(),
+              child: NotificationListener<Notification>(
+                onNotification: _onPageScroll,
+                child: buildBody(),
+              ),
             ),
           ),
         ),
@@ -5789,7 +5951,24 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       bottomNavigationBar: buildNav(),
       floatingActionButton: loading || loadError != null || currentIndex == 4
           ? null
-          : QuickChatButton(onTap: _openQuickChat),
+          : ValueListenableBuilder(
+              valueListenable: _chatButtonVisible,
+              builder: (_, visible, child) => IgnorePointer(
+                ignoring: !visible,
+                child: ExcludeSemantics(
+                  excluding: !visible,
+                  child: AnimatedScale(
+                    scale: visible ? 1 : 0,
+                    duration: Duration(
+                      milliseconds: prefersReducedMotion ? 0 : 180,
+                    ),
+                    curve: Curves.easeOut,
+                    child: child,
+                  ),
+                ),
+              ),
+              child: QuickChatButton(onTap: _openQuickChat),
+            ),
     );
   }
 }

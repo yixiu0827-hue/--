@@ -47,6 +47,7 @@ flutter:
   assets:
     - assets/boss.png
     - assets/顧北辰完成任務.png
+    - assets/顧北辰角色週報.jpeg
     - assets/boss_portrait.jpg
     - assets/boss_ceo.jpg
     - assets/audio/

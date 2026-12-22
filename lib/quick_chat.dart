@@ -63,6 +63,7 @@ typedef AddQuickTask = Future<bool> Function(
 Future<void> showQuickChat(
   BuildContext context, {
   required AddQuickTask onAdd,
+  required bool Function() remindersEnabled,
 }) {
   return showGeneralDialog<void>(
     context: context,
@@ -70,7 +71,8 @@ Future<void> showQuickChat(
     barrierLabel: '關閉對話',
     barrierColor: JC.a(Colors.black, 0.45),
     transitionDuration: const Duration(milliseconds: 220),
-    pageBuilder: (_, __, ___) => QuickChatPanel(onAdd: onAdd),
+    pageBuilder: (_, __, ___) =>
+        QuickChatPanel(onAdd: onAdd, remindersEnabled: remindersEnabled),
     transitionBuilder: (_, animation, __, child) {
       final curve = CurvedAnimation(
         parent: animation,
@@ -105,7 +107,14 @@ class _ChatEntry {
 
 class QuickChatPanel extends StatefulWidget {
   final AddQuickTask onAdd;
-  const QuickChatPanel({super.key, required this.onAdd});
+
+  /// 設定裡的「截止提醒」是否開啟；手機拒絕通知權限時也會變成關閉。
+  final bool Function() remindersEnabled;
+  const QuickChatPanel({
+    super.key,
+    required this.onAdd,
+    required this.remindersEnabled,
+  });
 
   @override
   State<QuickChatPanel> createState() => _QuickChatPanelState();
@@ -199,7 +208,9 @@ class _QuickChatPanelState extends State<QuickChatPanel> {
     } else {
       reply = _line(gu: '整理好了，確認一下。', bai: '我整理好了，這樣對嗎？', duo: '我們整理好了，你看看。');
     }
-    _add(_ChatEntry(reply, task: task));
+    final entry = _ChatEntry(reply, task: task);
+    if (widget.remindersEnabled()) entry.reminders = defaultReminders(task.due);
+    _add(entry);
   }
 
   Future<void> _confirm(_ChatEntry entry) async {
@@ -212,10 +223,20 @@ class _QuickChatPanelState extends State<QuickChatPanel> {
           : (entry.reminders.toList()..sort()),
     );
     if (!mounted) return;
-    setState(() => entry.state = saved ? _CardState.added : _CardState.waiting);
+    final muted =
+        saved &&
+        entry.task!.due != null &&
+        entry.reminders.isNotEmpty &&
+        !widget.remindersEnabled();
+    setState(() {
+      entry.state = saved ? _CardState.added : _CardState.waiting;
+      if (muted) entry.reminders = {};
+    });
     _add(
       _ChatEntry(
-        saved
+        muted
+            ? '已經新增了，但通知目前是關閉的，到時候沒辦法提醒你。可以到設定打開「截止提醒」。'
+            : saved
             ? _line(
                 gu: '已經替你記下來了。還有別的嗎？',
                 bai: '已經幫你新增了。還有想記的嗎？',
@@ -268,6 +289,7 @@ class _QuickChatPanelState extends State<QuickChatPanel> {
     if (entry.state == _CardState.editing) {
       return _TaskEditCard(
         entry: entry,
+        remindersEnabled: widget.remindersEnabled(),
         onCancel: () => setState(() => entry.state = _CardState.waiting),
         onSubmit: () => _confirm(entry),
       );
@@ -508,6 +530,18 @@ String _chatDueText(DateTime? due) {
   return '${due.month}/${due.day}（${weekdays[due.weekday - 1]}）$clock';
 }
 
+/// 預設在前 1 天和前 1 小時通知；來不及的就不選，
+/// 一小時內截止改成 10 分鐘前，十分鐘內截止改成截止時。
+Set<int> defaultReminders(DateTime? due, {DateTime? now}) {
+  if (due == null) return {};
+  final left = due.difference(now ?? DateTime.now());
+  bool inTime(int minutes) => left > Duration(minutes: minutes);
+  final usual = {1440, 60}.where(inTime).toSet();
+  if (usual.isNotEmpty) return usual;
+  if (inTime(10)) return {10};
+  return inTime(0) ? {0} : {};
+}
+
 String _reminderLabel(int minutes) {
   if (minutes == 0) return '截止時';
   if (minutes % 10080 == 0) return '${minutes ~/ 10080} 週前';
@@ -519,10 +553,12 @@ String _reminderLabel(int minutes) {
 /// 對話裡的修改卡片：在原地改完，直接新增。
 class _TaskEditCard extends StatefulWidget {
   final _ChatEntry entry;
+  final bool remindersEnabled;
   final VoidCallback onCancel;
   final VoidCallback onSubmit;
   const _TaskEditCard({
     required this.entry,
+    required this.remindersEnabled,
     required this.onCancel,
     required this.onSubmit,
   });
@@ -537,9 +573,10 @@ class _TaskEditCardState extends State<_TaskEditCard> {
   late DateTime? _due = widget.entry.task!.due;
   late String _priority = widget.entry.priority;
   late bool _remind = widget.entry.reminders.isNotEmpty;
-  late final Set<int> _reminders = widget.entry.reminders.isEmpty
-      ? {1440, 60}
-      : {...widget.entry.reminders};
+  late Set<int> _reminders = _remind
+      ? {...widget.entry.reminders}
+      : defaultReminders(_due);
+  bool _remindersTouched = false;
   bool _titleError = false;
 
   @override
@@ -568,7 +605,15 @@ class _TaskEditCardState extends State<_TaskEditCard> {
       context,
       _due?.toIso8601String() ?? '',
     );
-    if (picked != null && mounted) setState(() => _due = picked);
+    if (picked == null || !mounted) return;
+    setState(() {
+      _due = picked;
+      // 沒有動過通知時，依新的截止時間重新選。
+      if (!_remindersTouched) {
+        _reminders = defaultReminders(picked);
+        _remind = widget.remindersEnabled && _reminders.isNotEmpty;
+      }
+    });
   }
 
   Future<void> _addReminder() async {
@@ -582,7 +627,11 @@ class _TaskEditCardState extends State<_TaskEditCard> {
       ),
       builder: (_) => const _CustomReminderSheet(),
     );
-    if (minutes != null && mounted) setState(() => _reminders.add(minutes));
+    if (minutes == null || !mounted) return;
+    setState(() {
+      _remindersTouched = true;
+      _reminders.add(minutes);
+    });
   }
 
   void _submit() {
@@ -721,7 +770,10 @@ class _TaskEditCardState extends State<_TaskEditCard> {
                 Expanded(child: Text('發送通知', style: sans(13.5))),
                 JSwitch(
                   value: _remind,
-                  onChanged: (value) => setState(() => _remind = value),
+                  onChanged: (value) => setState(() {
+                    _remindersTouched = true;
+                    _remind = value;
+                  }),
                 ),
               ],
             ),
@@ -741,11 +793,10 @@ class _TaskEditCardState extends State<_TaskEditCard> {
                     _choice(
                       _reminderLabel(m),
                       _reminders.contains(m),
-                      () => setState(
-                        () => _reminders.contains(m)
-                            ? _reminders.remove(m)
-                            : _reminders.add(m),
-                      ),
+                      () => setState(() {
+                        _remindersTouched = true;
+                        if (!_reminders.remove(m)) _reminders.add(m);
+                      }),
                     ),
                   _choice('自訂…', false, _addReminder),
                 ],
