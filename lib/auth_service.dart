@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -8,9 +10,14 @@ import 'package:google_sign_in/google_sign_in.dart';
 import 'firebase_options.dart';
 import 'boss_persona.dart';
 
-/// 以 `--dart-define=WINDOWS_GOOGLE_OAUTH_CLIENT_ID=...` 注入桌面 OAuth 用戶端 ID。
+/// Windows 版 Google 登入使用的「電腦版應用程式」OAuth 用戶端 ID。
+///
+/// 把 Google Cloud 主控台顯示的用戶端 ID（結尾是 `.apps.googleusercontent.com`）
+/// 貼到 `defaultValue` 的引號內即可。用戶端 ID 不是密碼；請不要貼用戶端密鑰。
+/// 也可以改用 `--dart-define=WINDOWS_GOOGLE_OAUTH_CLIENT_ID=...` 傳入。
 const String windowsGoogleOAuthClientId = String.fromEnvironment(
   'WINDOWS_GOOGLE_OAUTH_CLIENT_ID',
+  defaultValue: '',
 );
 
 class CloudAffectionSnapshot {
@@ -32,7 +39,6 @@ class AuthService {
 
   bool firebaseReady = false;
   String? initializationError;
-  bool _googleInitialized = false;
   Future<void> _progressWriteQueue = Future<void>.value();
 
   User? get currentUser =>
@@ -52,7 +58,8 @@ class AuthService {
       firebaseReady = Firebase.apps.isNotEmpty;
       initializationError = null;
       if (firebaseReady) {
-        await _saveIdentityProfile(FirebaseAuth.instance.currentUser);
+        // 不等待雲端回應，離線時才不會卡在開啟畫面。
+        unawaited(_saveIdentityProfile(FirebaseAuth.instance.currentUser));
       }
     } catch (error) {
       firebaseReady = false;
@@ -68,17 +75,19 @@ class AuthService {
     if (auth.currentUser?.isAnonymous == true) return;
     if (auth.currentUser != null) await auth.signOut();
     final credential = await auth.signInAnonymously();
-    await _saveIdentityProfile(credential.user);
+    unawaited(_saveIdentityProfile(credential.user));
   }
 
-  Future<UserCredential> signInWithGoogle() async {
+  /// 登入 Google。若訪客改登入一個先前已註冊的 Google 帳號，回傳 true，
+  /// 此時 UID 已改變，金幣與角色應以該帳號的雲端資料為準。
+  Future<bool> signInWithGoogle() async {
     if (!firebaseReady) {
       throw StateError('Firebase 尚未完成設定，請先完成 Firebase 平台設定。');
     }
     final isWindows = defaultTargetPlatform == TargetPlatform.windows;
     if (isWindows && windowsGoogleOAuthClientId.trim().isEmpty) {
       throw StateError(
-        '尚未設定 Windows Google 登入。請建立 Google Cloud「桌面應用程式」OAuth Client ID，並以 WINDOWS_GOOGLE_OAUTH_CLIENT_ID 傳入。',
+        '尚未設定 Windows 版 Google 登入，請先填入「電腦版應用程式」用戶端 ID。',
       );
     }
     if (kIsWeb || defaultTargetPlatform == TargetPlatform.linux) {
@@ -89,7 +98,6 @@ class AuthService {
     final account = await google.signIn();
     if (account == null) throw StateError('已取消 Google 登入。');
     final googleAuth = await account.authentication;
-    _googleInitialized = true;
     final idToken = googleAuth.idToken;
     final accessToken = googleAuth.accessToken;
     if ((idToken == null || idToken.isEmpty) &&
@@ -104,14 +112,25 @@ class AuthService {
     final auth = FirebaseAuth.instance;
     final current = auth.currentUser;
     late final UserCredential result;
-    if (current?.isAnonymous == true) {
-      // 以連結方式升級訪客帳號，保持 UID 不變，讓之後 Firestore 資料能沿用。
-      result = await current!.linkWithCredential(credential);
+    var switchedAccount = false;
+    if (current != null && current.isAnonymous) {
+      try {
+        // 以連結方式升級訪客帳號，保持 UID 不變，讓之後 Firestore 資料能沿用。
+        result = await current.linkWithCredential(credential);
+      } on FirebaseAuthException catch (error) {
+        if (error.code != 'credential-already-in-use' &&
+            error.code != 'email-already-in-use') {
+          rethrow;
+        }
+        // 這個 Google 帳號以前註冊過，不能再連結到訪客，改為直接登入原帳號。
+        result = await auth.signInWithCredential(credential);
+        switchedAccount = true;
+      }
     } else {
       result = await auth.signInWithCredential(credential);
     }
-    await _saveIdentityProfile(result.user);
-    return result;
+    unawaited(_saveIdentityProfile(result.user));
+    return switchedAccount;
   }
 
   Future<void> _saveIdentityProfile(User? user) async {
@@ -187,12 +206,15 @@ class AuthService {
   Future<void> signOut() async {
     if (!firebaseReady) return;
     await FirebaseAuth.instance.signOut();
-    if (_googleInitialized) {
-      try {
-        await GoogleSignIn().signOut();
-      } on PlatformException catch (error) {
-        debugPrint('Google 登出提示：${error.message}');
-      }
+    // App 重新開啟後也要清除 Google 的登入狀態，下次才能選擇其他帳號。
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        windowsGoogleOAuthClientId.trim().isEmpty) {
+      return;
+    }
+    try {
+      await GoogleSignIn().signOut();
+    } catch (error) {
+      debugPrint('Google 登出提示：$error');
     }
   }
 
@@ -209,6 +231,19 @@ class AuthService {
           return 'Firebase 尚未啟用 Google 登入，請到 Firebase Authentication 開啟。';
         default:
           return error.message ?? '登入失敗，請稍後再試。';
+      }
+    }
+    if (error is PlatformException) {
+      final detail = '${error.code} ${error.message}';
+      if (detail.contains('network_error') ||
+          detail.contains('ApiException: 7')) {
+        return '網路連線失敗，請確認網路後再試一次。';
+      }
+      if (RegExp(r'ApiException: 10(?!\d)').hasMatch(detail)) {
+        return 'Android 尚未完成 Google 登入設定，請在 Firebase 加入這台電腦的 SHA-1 指紋。';
+      }
+      if (detail.contains('TimeoutException')) {
+        return '等待瀏覽器登入逾時，請再試一次，並在一分鐘內完成。';
       }
     }
     if (error is UnsupportedError) return error.message ?? '目前平台不支援 Google 登入。';

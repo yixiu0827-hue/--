@@ -95,7 +95,9 @@ void updateSystemUiStyle(bool isDark) {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isWindows && windowsGoogleOAuthClientId.trim().isNotEmpty) {
-    await GoogleSignInDart.register(clientId: windowsGoogleOAuthClientId);
+    await GoogleSignInDart.register(
+      clientId: windowsGoogleOAuthClientId.trim(),
+    );
   }
   await appTheme.load();
   JC.isDark = appTheme.isDark;
@@ -1887,6 +1889,14 @@ class _SplashScreenState extends State<SplashScreen>
 //  ACCOUNT GATE — 訪客或 Google 帳號
 // ============================================================
 
+/// 登入 Google；若從訪客換成先前註冊過的帳號，清除訪客尚未上傳的進度，
+/// 避免覆蓋該帳號的雲端金幣與角色。
+Future<bool> _signInWithGoogle() async {
+  final switched = await AuthService.instance.signInWithGoogle();
+  if (switched) await MemoStore.instance.clearPendingNotificationProgress();
+  return switched;
+}
+
 class AccountGateScreen extends StatefulWidget {
   const AccountGateScreen({super.key});
 
@@ -1927,9 +1937,15 @@ class _AccountGateScreenState extends State<AccountGateScreen> {
   }
 
   Future<void> _continueWithGoogle() async {
+    final user = AuthService.instance.currentUser;
+    if (user != null && !user.isAnonymous) {
+      // 已經登入過，直接進入，不必每次重新驗證。
+      _enterApp();
+      return;
+    }
     setState(() => _busy = true);
     try {
-      await AuthService.instance.signInWithGoogle();
+      await _signInWithGoogle();
       _enterApp();
     } catch (error) {
       if (!mounted) return;
@@ -4328,26 +4344,48 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
     );
   }
 
-  /// 記事頁右下角的「寫記事」，捲動時也按得到。
-  Widget buildWriteNoteButton() {
-    return FilledButton.icon(
-      onPressed: () => openEditor(),
-      style: FilledButton.styleFrom(
-        backgroundColor: JC.gold,
-        foregroundColor: JC.bg,
-        elevation: 4,
-        minimumSize: const Size(0, 48),
-        padding: const EdgeInsets.symmetric(horizontal: 18),
-        shape: const StadiumBorder(),
+  /// 記事格子的第一格，點了就寫新記事。
+  Widget buildWriteNoteCard() {
+    return Semantics(
+      button: true,
+      child: Pressable(
+        scale: 0.97,
+        onTap: () => openEditor(),
+        child: Container(
+          width: double.infinity,
+          constraints: const BoxConstraints(minHeight: 112),
+          decoration: BoxDecoration(
+            color: JC.a(JC.gold, 0.08),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: JC.a(JC.gold, 0.55)),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.add_rounded, size: 28, color: JC.gold),
+              const SizedBox(height: 6),
+              Text('寫記事', style: sans(14, c: JC.gold)),
+            ],
+          ),
+        ),
       ),
-      icon: const Icon(Icons.edit_rounded, size: 17),
-      label: Text('寫記事', style: sans(14, c: JC.bg, w: FontWeight.w700)),
     );
   }
 
   Widget buildNoteGrid(List<Memo> list) {
     final left = <Widget>[];
     final right = <Widget>[];
+
+    // 搜尋結果裡不放「寫記事」。
+    final showWrite = searchText.trim().isEmpty;
+    if (showWrite) {
+      left.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: buildWriteNoteCard(),
+        ),
+      );
+    }
 
     for (int i = 0; i < list.length; i++) {
       final w = Reveal(
@@ -4357,7 +4395,7 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
           child: buildNoteCard(list[i]),
         ),
       );
-      (i.isEven ? left : right).add(w);
+      (i.isEven == showWrite ? right : left).add(w);
     }
 
     return Row(
@@ -5453,9 +5491,12 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
                 onTap: () async {
                   if (isGuest) {
                     try {
-                      await AuthService.instance.signInWithGoogle();
+                      final switched = await _signInWithGoogle();
+                      if (switched) await _load(checkOverdueOnStartup: true);
                       if (mounted) setState(() {});
-                      toast('Google 帳號已連結。');
+                      toast(
+                        switched ? '已登入原有帳號，金幣與角色以雲端為準。' : 'Google 帳號已連結。',
+                      );
                     } catch (e) {
                       toast(AuthService.userMessage(e));
                     }
@@ -5748,15 +5789,6 @@ class _JibaHomeState extends State<JibaHome> with WidgetsBindingObserver {
       bottomNavigationBar: buildNav(),
       floatingActionButton: loading || loadError != null || currentIndex == 4
           ? null
-          : currentIndex == 1
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                buildWriteNoteButton(),
-                const SizedBox(width: 10),
-                QuickChatButton(onTap: _openQuickChat),
-              ],
-            )
           : QuickChatButton(onTap: _openQuickChat),
     );
   }
